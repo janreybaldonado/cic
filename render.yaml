@@ -61,10 +61,7 @@ services:
     staticPublishPath: frontend/dist
     envVars:
       - key: VITE_API_URL
-        fromService:
-          name: nir-gsds-api
-          type: web
-          property: host
+        value: https://nir-gsds-api.onrender.com
 
 databases:
   - name: nir-gsds-db
