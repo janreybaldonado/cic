@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["PII_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
@@ -12,13 +14,29 @@ os.environ.pop("RENDER", None)
 
 from app import main
 from app.db import Base, SessionLocal, engine
-from app.models import LaborSignal, NotificationDelivery, Program, Student, User
+from app.models import Alert, LaborSignal, NotificationDelivery, Program, Student, User
 from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
 from app.privacy import decrypt_contact
 from app.seed import seed_database
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_seed_database_inserts_alerts_after_students_with_foreign_keys_enabled(self):
+        seed_engine = create_engine("sqlite://")
+
+        @event.listens_for(seed_engine, "connect")
+        def enable_foreign_keys(connection, _):
+            connection.execute("PRAGMA foreign_keys=ON")
+
+        Base.metadata.create_all(bind=seed_engine)
+        seed_db = sessionmaker(bind=seed_engine)()
+        try:
+            seed_database(seed_db)
+            self.assertEqual(seed_db.query(Alert).count(), 3)
+        finally:
+            seed_db.close()
+            seed_engine.dispose()
+
     def setUp(self):
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)

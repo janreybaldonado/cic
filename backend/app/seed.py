@@ -31,6 +31,7 @@ def seed_database(db: Session):
         Institution(id="su", name="Silliman University", province="Negros Oriental", short_name="SU", campuses="Main Campus"),
     ]
     db.add_all(institutions)
+    db.flush()
 
     db.add_all([
         Program(id="bsit", institution_id="chmsu", name="BS Information Technology", category="IT", graduates=180, employed=132, underemployed=18, enrollment=420, base_capacity=230, demand=260, skill_tags="software development, python, databases"),
@@ -41,6 +42,7 @@ def seed_database(db: Session):
         Program(id="bsa", institution_id="usls", name="BS Accountancy", category="Business", graduates=140, employed=95, underemployed=23, enrollment=260, base_capacity=170, demand=108, skill_tags="accounting, auditing, financial analysis"),
         Program(id="bsn", institution_id="su", name="BS Nursing", category="Health", graduates=120, employed=101, underemployed=7, enrollment=240, base_capacity=150, demand=138, skill_tags="nursing, patient care, clinical assessment"),
     ])
+    db.flush()
     db.add_all([
         Student(id="2026-001", name="Ana Dela Cruz", institution_id="chmsu", program_id="bsit", year_level=3, gpa=1.9, attendance=72, milestones=2, status="At Risk"),
         Student(id="2026-002", name="Marco Santos", institution_id="chmsu", program_id="bscs", year_level=4, gpa=1.7, attendance=91, milestones=4, status="Healthy"),
@@ -48,6 +50,7 @@ def seed_database(db: Session):
         Student(id="2026-004", name="John Paul Gomez", institution_id="chmsu", program_id="bsed", year_level=3, gpa=2.1, attendance=84, milestones=3, status="Watch"),
         Student(id="2026-005", name="Maria Torres", institution_id="usls", program_id="bsa", year_level=4, gpa=1.6, attendance=94, milestones=5, status="Healthy"),
     ])
+    db.flush()
     db.add_all([
         Graduate(id="grad-1", name="Rina Mendoza", institution_id="chmsu", program_id="bsit", graduation_year=2025, employed=True, matched=True, occupation="Software Developer"),
         Graduate(id="grad-2", name="Earl Villanueva", institution_id="norsu", program_id="bsee", graduation_year=2025, employed=True, matched=False, occupation="Technical Support"),
