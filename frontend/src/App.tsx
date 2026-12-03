@@ -149,6 +149,7 @@ export default function App() {
   const [loginError, setLoginError] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
+  const [capacityPlanMessage, setCapacityPlanMessage] = useState("");
 
   async function api(path: string, options: RequestInit = {}) {
     const response = await fetch(`${API}${path}`, {
@@ -344,9 +345,17 @@ export default function App() {
   }
   async function generateCapacityPlan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setActionError("");
+    setCapacityPlanMessage("");
     const form = new FormData(event.currentTarget);
-    await api("/api/capacity/plans/generate", { method: "POST", body: JSON.stringify({ academic_year: form.get("academic_year"), term: form.get("term") }) });
+    const result: { created: number; updated: number; plans: CapacityPlan[] } = await api("/api/capacity/plans/generate", { method: "POST", body: JSON.stringify({ academic_year: form.get("academic_year"), term: form.get("term") }) });
     await refresh();
+    setCapacityPlanMessage(result.created || result.updated
+      ? `${result.created} new ${result.created === 1 ? "proposal" : "proposals"} created; ${result.updated} existing ${result.updated === 1 ? "proposal" : "proposals"} refreshed.`
+      : result.plans.length
+        ? "No changes made; all existing proposals for this term are already approved."
+        : "No proposals were generated for this period.");
+    document.getElementById("capacity-plans")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
   async function approveCapacityPlan(plan: CapacityPlan) {
     await api(`/api/capacity/plans/${plan.id}`, { method: "PATCH", body: JSON.stringify({ approved_capacity: plan.proposedCapacity }) });
@@ -420,7 +429,10 @@ export default function App() {
           {view === "Enrollment Capacity" && dashboard && <div className="space-y-4">
             {user.role === "admin" && <form onSubmit={(event) => generateCapacityPlan(event).catch(showActionError)} className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4"><div><label className="block text-xs text-slate-500">Academic year</label><input name="academic_year" required pattern="[0-9]{4}-[0-9]{4}" placeholder="2026-2027" defaultValue="2026-2027" className="rounded border p-2"/></div><div><label className="block text-xs text-slate-500">Term</label><select name="term" className="rounded border p-2"><option>1st Semester</option><option>2nd Semester</option><option>Summer</option></select></div><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Generate regional cap proposals</button></form>}
             <TablePanel title="Program capacity analysis" headers={["Institution / Program","Enrollment","Base capacity","Demand","Recommended","Demand Z-score","Skill Z-score","Action"]} rows={dashboard.recommendations.map((row) => [row.name,String(row.enrollment),String(row.baseCapacity),String(row.demand),String(row.recommendedCapacity),String(row.demandZ),row.skillDemandZ === null ? "Not scored" : String(row.skillDemandZ),row.status])} />
-            <TablePanel title="Academic-term capacity plans" headers={["Program","Academic year","Term","Proposed","Approved","Status","Decision"]} rows={capacityPlans.map((plan) => [plan.programName,plan.academicYear,plan.term,String(plan.proposedCapacity),plan.approvedCapacity === null ? "—" : String(plan.approvedCapacity),plan.status,user.role === "admin" && plan.status !== "Approved" ? "Approve proposal" : "—"])} />
+            <div id="capacity-plans" className="scroll-mt-4">
+              {capacityPlanMessage && <p role="status" className="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{capacityPlanMessage}</p>}
+              <TablePanel title="Academic-term capacity plans" headers={["Program","Academic year","Term","Proposed","Approved","Status","Decision"]} rows={capacityPlans.map((plan) => [plan.programName,plan.academicYear,plan.term,String(plan.proposedCapacity),plan.approvedCapacity === null ? "—" : String(plan.approvedCapacity),plan.status,user.role === "admin" && plan.status !== "Approved" ? "Approve proposal" : "—"])} />
+            </div>
             {user.role === "admin" && <div className="flex flex-wrap gap-2">{capacityPlans.filter((plan) => plan.status !== "Approved").map((plan) => <button key={plan.id} onClick={() => approveCapacityPlan(plan).catch(showActionError)} className="rounded border border-blue-200 bg-white px-3 py-2 text-sm text-blue-700">Approve {plan.programName} ({plan.proposedCapacity})</button>)}</div>}
             {capacityPlans.length > 0 && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-2 font-bold">Recommendation method and limits</h3><p className="text-sm text-slate-600">Proposals use regional program-demand Z-scores, graduate employment rate, and the documented bounded adjustment formula. Approval is an explicit administrator decision; this tool does not silently change registrar enrollment records. Review the rationale and validate policy thresholds with CHED/NIR stakeholders before adoption.</p>{capacityPlans.slice(0, 3).map((plan) => <p key={plan.id} className="mt-2 text-xs text-slate-500">{plan.programName}: {plan.rationale}</p>)}</section>}
           </div>}
