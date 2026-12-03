@@ -148,6 +148,7 @@ export default function App() {
   const [view, setView] = useState("Dashboard");
   const [loginError, setLoginError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [actionSuccess, setActionSuccess] = useState("");
 
   async function api(path: string, options: RequestInit = {}) {
     const response = await fetch(`${API}${path}`, {
@@ -357,11 +358,15 @@ export default function App() {
   }
   async function updateProgramSkills(event: FormEvent<HTMLFormElement>, programId: string) {
     event.preventDefault();
+    setActionError("");
+    setActionSuccess("");
     const form = new FormData(event.currentTarget);
     await api(`/api/programs/${programId}/skills`, { method: "PATCH", body: JSON.stringify({ skill_tags: form.get("skill_tags") }) });
+    setActionSuccess("Program skill tags saved.");
     await refresh();
   }
   function showActionError(error: unknown) {
+    setActionSuccess("");
     setActionError(error instanceof Error ? error.message : "The requested action failed.");
   }
   function logout() {
@@ -405,6 +410,7 @@ export default function App() {
       <main>
         <header className="flex h-20 items-center justify-between border-b border-slate-200 bg-white px-5 md:px-8"><div><p className="text-xs font-bold uppercase tracking-wider text-blue-600">Analytics workspace</p><h2 className="mt-1 text-xl font-bold">{view}</h2></div><div className="text-right"><strong className="block text-sm">{user.name}</strong><span className="text-xs text-slate-500">{user.role}</span></div></header>
         <div className="p-4 md:p-8">
+          {actionSuccess && <div role="status" className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{actionSuccess}</div>}
           {actionError && <div role="alert" className="mb-4 flex justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{actionError}<button onClick={() => setActionError("")}>Dismiss</button></div>}
           {view === "Dashboard" && dashboard && <DashboardView dashboard={dashboard} onScan={runRetentionScan} onResolve={resolveAlert} />}
           {view === "Z-Score Analytics" && dashboard && <ZScoreView dashboard={dashboard} />}
@@ -462,7 +468,7 @@ export default function App() {
               </form>
             </div>}
             <TablePanel title="HEI institutions and campuses" headers={["Institution","Province","Campuses"]} rows={operations.institutions.map((row) => [row.name,row.province,row.campuses.join(", ")])} />
-            {user.role === "admin" && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Maintain NIR program skill tags</h3><p className="mb-3 text-xs text-slate-500">Use an agreed vocabulary; tags are matched exactly after case and separator normalization.</p><div className="space-y-2">{dashboard?.recommendations.map((program) => <form key={program.id} onSubmit={(event) => updateProgramSkills(event, program.id).catch(showActionError)} className="grid gap-2 sm:grid-cols-[1fr_2fr_auto]"><label className="self-center text-sm">{program.name}</label><input name="skill_tags" defaultValue={program.skillTags.join(", ")} placeholder="Comma-separated skill tags" className="rounded border p-2 text-sm"/><button className="rounded border px-3 py-2 text-sm">Save tags</button></form>)}</div></section>}
+            {user.role === "admin" && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Maintain NIR program skill tags</h3><p className="mb-3 text-xs text-slate-500">Use an agreed vocabulary; tags are matched exactly after case and separator normalization.</p><div className="space-y-2">{dashboard?.recommendations.map((program) => <form key={program.id} onSubmit={(event) => updateProgramSkills(event, program.id).catch(showActionError)} className="grid gap-2 sm:grid-cols-[1fr_2fr_auto]"><label className="self-center text-sm">{program.name}</label><input name="skill_tags" defaultValue={program.skillTags.join(", ")} placeholder="Comma-separated skill tags" className="rounded border p-2 text-sm"/><button type="submit" className="rounded border px-3 py-2 text-sm">Save tags</button></form>)}</div></section>}
             {(user.role === "admin" || user.role === "institution") && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white"><div className="flex items-center justify-between border-b px-4 py-3"><h3 className="font-bold">Student alert deliveries</h3>{user.role === "admin" && <button onClick={() => retryNotifications().catch(showActionError)} className="rounded border px-3 py-1 text-sm">Retry pending/failed</button>}</div><TablePanel title="" headers={["Student record","Channel","Status","Provider result","Attempts","Created"]} rows={notifications.map((item) => [item.studentId,item.channel,item.status,item.result,String(item.attemptCount),new Date(item.createdAt).toLocaleString()])} /></section>}
             <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-3 font-bold">Authorized external feeds</h3><div className="grid gap-3 md:grid-cols-2">{operations.integrations.map((row) => {const provider = row.name.includes("DOLE") ? "dole" : row.name.includes("PESO") ? "peso" : row.name.includes("DepEd") ? "deped" : row.name.includes("PhilJobNet") ? "philjobnet" : row.name.includes("Industry") ? "industry" : null; return <div key={row.name} className="rounded-lg border border-slate-100 p-3"><strong>{row.name}</strong><p className="text-sm text-slate-600">{row.status} · {row.mode}</p>{user.role !== "institution" && provider && <button onClick={() => syncFeed(provider).catch(showActionError)} className="mt-2 rounded border px-3 py-1 text-sm">Sync {provider} feed</button>}</div>;})}</div></section>
             {user.role === "admin" && <form onSubmit={(event) => updateCompliance(event).catch(showActionError)} className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-1 font-bold">Compliance checklist tracker</h3><p className="mb-3 text-xs text-amber-700">Status tracking only. Selecting “Approved” does not grant IRB, privacy, security, or agency approval.</p><div className="grid gap-3 sm:grid-cols-2">{Object.entries(operations.compliance).map(([key,value]) => <label key={key} className="text-sm">{key}<select name={key} defaultValue={value} className="mt-1 block w-full rounded border p-2">{["Pending","In progress","Approved","Prepared","Draft"].map((option) => <option key={option}>{option}</option>)}</select></label>)}</div><button className="mt-3 rounded-lg bg-blue px-4 py-2 font-bold text-white">Save compliance statuses</button></form>}
