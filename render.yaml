@@ -32,10 +32,7 @@ services:
       - key: SMS_API_KEY
         sync: false
       - key: FRONTEND_ORIGINS
-        fromService:
-          name: nir-gsds-web
-          type: web
-          property: host
+        value: https://nir-gsds-web.onrender.com
       - key: DOLE_FEED_URL
         sync: false
       - key: DOLE_FEED_API_KEY
