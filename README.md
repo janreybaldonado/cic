@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Negros Island Region Graduate Supply and Demand System
 
 The application is a React/TypeScript frontend and FastAPI backend for regional HEI workforce analytics. CHMSU is included as one of the NIR institutions; the analytics comparison group covers all configured NIR programs.
@@ -86,6 +85,3 @@ Administrators and labor analysts can upload aggregate labor-signal CSVs from th
 6. Review the frontend/API origin and Render environment variables, then verify `/openapi.json` and the login flow.
 
 The Render blueprint is deployment configuration; it does not deploy itself. External provider access, institutional data-sharing agreements, IRB/privacy approvals, backups, and operational monitoring require the project owners' authorization and account configuration.
-=======
-# cic
->>>>>>> 275b22117e23f5717c3165c37df9c62b3fb77b82
