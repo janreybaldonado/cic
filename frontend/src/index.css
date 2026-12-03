@@ -5,3 +5,23 @@
 :root { font-family: Inter, "Segoe UI", sans-serif; color: #1d2738; background: #f5f7fb; }
 body { margin: 0; }
 button, input { font: inherit; }
+
+@media print {
+  @page { margin: 16mm; }
+  body { background: white !important; }
+  body * { visibility: hidden !important; }
+  #report-print, #report-print * { visibility: visible !important; }
+  #report-print {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  #report-print .no-print { display: none !important; }
+  #report-print .report-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #report-print .report-card { background: white !important; border: 1px solid #d1d5db; }
+}
