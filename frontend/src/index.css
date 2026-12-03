@@ -10,8 +10,8 @@ button, input { font: inherit; }
   @page { margin: 16mm; }
   body { background: white !important; }
   body * { visibility: hidden !important; }
-  #report-print, #report-print * { visibility: visible !important; }
-  #report-print {
+  .print-target, .print-target * { visibility: visible !important; }
+  .print-target {
     position: absolute;
     left: 0;
     top: 0;
@@ -21,7 +21,7 @@ button, input { font: inherit; }
     border-radius: 0 !important;
     box-shadow: none !important;
   }
-  #report-print .no-print { display: none !important; }
-  #report-print .report-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  #report-print .report-card { background: white !important; border: 1px solid #d1d5db; }
+  .print-target .no-print { display: none !important; }
+  .print-target .report-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .print-target .report-card { background: white !important; border: 1px solid #d1d5db; }
 }
