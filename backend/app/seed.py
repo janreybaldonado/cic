@@ -3,12 +3,81 @@ import os
 from sqlalchemy.orm import Session
 
 from .auth import hash_password
-from .models import Alert, Audit, Graduate, Institution, LaborSignal, Program, Student, SystemSetting, User
+from .models import Alert, Audit, Graduate, Institution, LaborSignal, Program, ProjectDeliverable, Student, SystemSetting, User
 
 PRODUCTION_DEMO_USER_EMAILS = (
     "chmsu.registrar@example.test",
     "labor.analyst@example.test",
 )
+
+DEFAULT_PROJECT_DELIVERABLES = (
+    (
+        "data-coverage",
+        "Data readiness",
+        "Verify participating HEI, campus, and program coverage against the approved regional roster.",
+        "Regional administrator",
+    ),
+    (
+        "ethics-privacy",
+        "Ethics and data-sharing",
+        "Obtain and document required ethics, privacy, consent, and institutional data-sharing approvals.",
+        "Regional administrator",
+    ),
+    (
+        "labor-feeds",
+        "Authorized labor-market feeds",
+        "Confirm agency authorization, configure live feed endpoints, and verify reporting periods and provenance.",
+        "Labor market analyst",
+    ),
+    (
+        "analytics-policy",
+        "Analytics and capacity policy",
+        "Agree the skill taxonomy, comparison population, and capacity thresholds with the participating stakeholders.",
+        "Regional administrator",
+    ),
+    (
+        "graduate-tracing",
+        "Graduate tracing",
+        "Validate graduate tracer fields and establish authorized links to employment or graduate registries.",
+        "HEI registrar",
+    ),
+    (
+        "pilot-evaluation",
+        "Pilot and empirical evaluation",
+        "Run the approved pilot and record the evaluation method, results, limitations, and corrective actions.",
+        "Project team",
+    ),
+    (
+        "user-training",
+        "Multi-campus training",
+        "Train registrar and analyst users and record participating campuses and training materials.",
+        "Project team",
+    ),
+    (
+        "handover",
+        "Handover and operations",
+        "Document system ownership, data management, backups, monitoring, support, and handover acceptance.",
+        "Project team",
+    ),
+)
+
+
+def ensure_project_deliverables(db: Session):
+    existing_ids = {row.id for row in db.query(ProjectDeliverable.id).all()}
+    for deliverable_id, category, description, owner_role in DEFAULT_PROJECT_DELIVERABLES:
+        if deliverable_id not in existing_ids:
+            db.add(ProjectDeliverable(
+                id=deliverable_id,
+                category=category,
+                title=category,
+                description=description,
+                owner_role=owner_role,
+                status="Not started",
+                evidence_reference="",
+                notes="",
+                updated_by="System",
+            ))
+
 
 def seed_database(db: Session):
     if os.getenv("RENDER"):
@@ -25,6 +94,7 @@ def seed_database(db: Session):
             db.commit()
 
     if db.query(Institution).first():
+        ensure_project_deliverables(db)
         existing_settings = {setting.key for setting in db.query(SystemSetting).all()}
         for key, value in {
             "compliance.irb": "Pending",
@@ -100,4 +170,5 @@ def seed_database(db: Session):
         SystemSetting(key="compliance.consent_template", value="Prepared"),
         SystemSetting(key="compliance.retention_policy", value="Draft"),
     ])
+    ensure_project_deliverables(db)
     db.commit()

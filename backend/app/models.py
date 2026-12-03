@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from .db import Base
@@ -140,3 +140,18 @@ class SystemSetting(Base):
     __tablename__ = "system_settings"
     key = Column(String, primary_key=True)
     value = Column(String, nullable=False)
+
+
+class ProjectDeliverable(Base):
+    __tablename__ = "project_deliverables"
+    id = Column(String, primary_key=True)
+    category = Column(String(100), nullable=False)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False)
+    owner_role = Column(String(100), nullable=False, default="")
+    target_date = Column(Date, nullable=True)
+    status = Column(String(20), nullable=False, default="Not started")
+    evidence_reference = Column(Text, nullable=False, default="")
+    notes = Column(Text, nullable=False, default="")
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_by = Column(String(254), nullable=False, default="System")

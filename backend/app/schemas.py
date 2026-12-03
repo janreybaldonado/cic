@@ -1,4 +1,6 @@
 import re
+from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -117,6 +119,12 @@ class GraduateCreate(BaseModel):
     occupation: str
     skill_tags: str = Field(default="", max_length=1000)
 
+    @model_validator(mode="after")
+    def require_employment_for_degree_match(self):
+        if self.matched and not self.employed:
+            raise ValueError("A graduate must be employed to be marked degree-matched")
+        return self
+
 
 class CapacityPlanGenerate(BaseModel):
     academic_year: str = Field(pattern=r"^\d{4}-\d{4}$")
@@ -150,3 +158,56 @@ class UserCreate(BaseModel):
 class PasswordChange(BaseModel):
     current_password: str
     new_password: str = Field(min_length=12, max_length=200)
+
+
+DeliverableStatus = Literal["Not started", "In progress", "Blocked", "Submitted", "Verified"]
+
+
+class ProjectDeliverableCreate(BaseModel):
+    category: str = Field(min_length=1, max_length=100)
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1, max_length=4000)
+    owner_role: str = Field(default="", max_length=100)
+    target_date: date | None = None
+    status: DeliverableStatus = "Not started"
+    evidence_reference: str = Field(default="", max_length=2000)
+    notes: str = Field(default="", max_length=4000)
+
+    @field_validator("category", "title", "description")
+    @classmethod
+    def require_deliverable_text(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("This field must not be blank")
+        return value
+
+    @field_validator("owner_role")
+    @classmethod
+    def trim_deliverable_owner(cls, value):
+        return value.strip()
+
+
+class ProjectDeliverableUpdate(BaseModel):
+    category: str | None = Field(default=None, min_length=1, max_length=100)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, min_length=1, max_length=4000)
+    owner_role: str | None = Field(default=None, max_length=100)
+    target_date: date | None = None
+    status: DeliverableStatus | None = None
+    evidence_reference: str | None = Field(default=None, max_length=2000)
+    notes: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("category", "title", "description")
+    @classmethod
+    def require_nonblank_optional_deliverable_text(cls, value):
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            raise ValueError("This field must not be blank")
+        return value
+
+    @field_validator("owner_role", "evidence_reference", "notes")
+    @classmethod
+    def trim_optional_deliverable_text(cls, value):
+        return value.strip() if value is not None else value

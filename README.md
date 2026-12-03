@@ -61,9 +61,14 @@ Students and graduates are data subjects represented by records, not login roles
 - Retention scan, alert resolution, and intervention records
 - Labor signal entry, provenance-aware aggregate CSV snapshots, and authorized DOLE/PESO JSON feed adapters
 - Persisted compliance statuses, summary report export, and audit trail
+- Proposal-deliverable tracking for data readiness, ethics/privacy, integrations, analytics validation, pilot evaluation, training, and handover
 - JWT login, hashed passwords, and institution-level record scoping
 
+The Proposal Delivery page starts with unverified project tasks marked “Not started.” Administrators can assign owners and due dates, record evidence references, and track progress; users can view the tracker. “Verified” is an internal tracking status only and does not grant external ethics, privacy, agency, or institutional approval. Evidence references are not file uploads; do not enter credentials or student personal data. The summary report includes deliverable status counts.
+
 Student risk is recalculated when student records are created or updated, as well as by an explicit retention scan. Skill analytics and matching require skill tags; the system does not infer a skill taxonomy from program names. Capacity outputs are planning proposals, not automatic enrollment restrictions. The proposal does not define validated thresholds or a skill taxonomy, so those must be approved by CHED/NIR stakeholders before operational policy use.
+
+Graduate degree-match status is only valid for employed graduates. The match rate is calculated as degree-matched employed graduates divided by all employed graduates.
 
 The provisional capacity recommendation is `round(base_capacity * (1 + clamp(0.08 * demand_z, -0.15, 0.25)) * (0.85 + 0.15 * clamp(employment_rate, 0.5, 1.0)))`; a zero base capacity remains zero. `demand_z` is computed across NIR program vacancy values, and `employment_rate = employed graduates / graduates` (zero if there are no graduates). Program action labels use graduates-to-demand ratio thresholds of 1.25 and 0.85. These are implementation assumptions, not a proposal-specified or externally validated policy; admins must review every proposed cap.
 

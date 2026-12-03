@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -15,8 +17,8 @@ os.environ.pop("RENDER", None)
 
 from app import main
 from app.db import Base, SessionLocal, engine
-from app.models import Alert, CapacityPlan, Institution, LaborSignal, NotificationDelivery, Program, Student, User
-from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
+from app.models import Alert, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, User
+from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
 from app.privacy import decrypt_contact
 from app.seed import seed_database
 
@@ -87,6 +89,35 @@ class WorkflowTests(unittest.TestCase):
             main.update_graduate("grad-1", graduate, self.user, self.db)
         self.assertEqual(graduate_error.exception.status_code, 422)
 
+    def test_degree_match_requires_employment(self):
+        with self.assertRaises(ValueError):
+            GraduateCreate(
+                id="unemployed-match", name="Graduate Example", institution_id="chmsu",
+                program_id="bsit", graduation_year=2025, employed=False, matched=True,
+                occupation="Software Developer",
+            )
+
+    def test_unemployed_legacy_match_does_not_inflate_match_rate(self):
+        self.db.add(Graduate(
+            id="legacy-unemployed-match", name="Legacy Graduate", institution_id="chmsu",
+            program_id="bsit", graduation_year=2025, employed=False, matched=True,
+            occupation="Software Developer",
+        ))
+        self.db.commit()
+
+        dashboard = main.dashboard(self.user, self.db)
+        report = main.summary_report(self.user, self.db)
+        legacy_record = next(row for row in dashboard["graduates"] if row["id"] == "legacy-unemployed-match")
+        self.assertFalse(legacy_record["matched"])
+        self.assertEqual(dashboard["metrics"]["graduateMatchRate"], 50)
+        self.assertEqual(report["matchRate"], 50)
+
+        with patch("app.main.StreamingResponse", side_effect=lambda chunks, **_: next(iter(chunks))):
+            exported_csv = main.export_csv("graduates", self.user, self.db)
+        exported_rows = list(csv.DictReader(io.StringIO(exported_csv)))
+        exported_legacy_record = next(row for row in exported_rows if row["id"] == "legacy-unemployed-match")
+        self.assertEqual(exported_legacy_record["matched"], "False")
+
     def test_alert_resolution_requires_a_boolean(self):
         with self.assertRaises(HTTPException) as error:
             main.resolve_alert("a-1", {"resolved": "false"}, self.user, self.db)
@@ -149,6 +180,7 @@ class WorkflowTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+        engine.dispose()
 
     def test_capacity_tracer_and_consent_gated_retention_workflows(self):
         program = ProgramCreate(
@@ -383,6 +415,80 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(response["user"]["email"], "chmsu.registrar@example.test")
         self.assertEqual(response["user"]["role"], "institution")
+
+    def test_project_deliverables_are_seeded_idempotently_and_visible_to_project_roles(self):
+        deliverables = main.list_project_deliverables(
+            {"id": "analyst-user", "role": "analyst", "institution_id": None},
+            self.db,
+        )
+        self.assertEqual(len(deliverables), 8)
+        self.assertTrue(all(item["status"] == "Not started" for item in deliverables))
+
+        seed_database(self.db)
+        self.assertEqual(self.db.query(ProjectDeliverable).count(), 8)
+
+    def test_project_deliverables_require_admin_and_evidence_for_submission(self):
+        analyst = {"id": "analyst-user", "role": "analyst", "institution_id": None}
+        task = self.db.query(ProjectDeliverable).filter_by(id="ethics-privacy").one()
+        with self.assertRaises(HTTPException) as forbidden:
+            main.update_project_deliverable(task.id, ProjectDeliverableUpdate(status="In progress"), analyst, self.db)
+        self.assertEqual(forbidden.exception.status_code, 403)
+
+        with self.assertRaises(HTTPException) as missing_evidence:
+            main.update_project_deliverable(task.id, ProjectDeliverableUpdate(status="Verified"), self.user, self.db)
+        self.assertEqual(missing_evidence.exception.status_code, 422)
+
+        with self.assertRaises(HTTPException) as null_status:
+            main.update_project_deliverable(task.id, ProjectDeliverableUpdate(status=None), self.user, self.db)
+        self.assertEqual(null_status.exception.status_code, 422)
+
+        cleared_notes = main.update_project_deliverable(
+            task.id,
+            ProjectDeliverableUpdate(notes=None),
+            self.user,
+            self.db,
+        )
+        self.assertEqual(cleared_notes["notes"], "")
+
+        updated = main.update_project_deliverable(
+            task.id,
+            ProjectDeliverableUpdate(
+                status="Verified",
+                evidence_reference="Approval record reviewed by project administrator",
+            ),
+            self.user,
+            self.db,
+        )
+        self.assertEqual(updated["status"], "Verified")
+        self.assertEqual(updated["evidenceReference"], "Approval record reviewed by project administrator")
+
+    def test_project_deliverable_routes_are_registered(self):
+        routes = main.app.openapi()["paths"]
+        self.assertIn("get", routes["/api/project-deliverables"])
+        self.assertIn("post", routes["/api/project-deliverables"])
+        self.assertIn("patch", routes["/api/project-deliverables/{deliverable_id}"])
+
+    def test_project_deliverable_creation_records_due_date_and_rejects_empty_titles(self):
+        created = main.create_project_deliverable(
+            ProjectDeliverableCreate(
+                category="Evaluation",
+                title="Usability study",
+                description="Record the approved pilot evaluation results.",
+                owner_role="Project team",
+                target_date="2027-01-15",
+            ),
+            self.user,
+            self.db,
+        )
+        self.assertEqual(created["targetDate"], "2027-01-15")
+        self.assertEqual(created["status"], "Not started")
+
+        with self.assertRaises(ValueError):
+            ProjectDeliverableCreate(
+                category=" ",
+                title=" ",
+                description=" ",
+            )
 
 
 if __name__ == "__main__":

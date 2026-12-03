@@ -23,9 +23,9 @@ from sqlalchemy.orm import Session
 from .analytics import calculate_skill_zscores, normalize_skill_tags, recommend_capacity
 from .auth import SECRET_KEY, ALGORITHM, create_token, hash_password, verify_password
 from .db import Base, SessionLocal, engine, get_db
-from .models import Alert, Audit, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, Student, SystemSetting, User
+from .models import Alert, Audit, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, SystemSetting, User
 from .privacy import decrypt_contact, encrypt_contact
-from .schemas import AlertCreate, CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, InstitutionCreate, LaborSignalCreate, LoginRequest, PasswordChange, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
+from .schemas import AlertCreate, CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, InstitutionCreate, LaborSignalCreate, LoginRequest, PasswordChange, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
 from .seed import seed_database
 
 if engine.dialect.name == "sqlite":
@@ -304,7 +304,7 @@ def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db))
     graduates = db.query(Graduate).filter(Graduate.institution_id.in_(institution_ids)).all()
     alerts = db.query(Alert).join(Student, Alert.student_id == Student.id).filter(Student.institution_id.in_(institution_ids)).all()
     employed = sum(1 for graduate in graduates if graduate.employed)
-    matched = sum(1 for graduate in graduates if graduate.matched)
+    matched = sum(1 for graduate in graduates if graduate.employed and graduate.matched)
 
     # Use every configured NIR program even for institution-scoped logins.
     regional_programs = db.query(Program).all()
@@ -347,7 +347,7 @@ def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db))
         },
         "skillZScoreAnalytics": {key: value for key, value in skill_analytics.items() if key != "programScores"},
         "institutions": [{"id": item.id, "name": item.name, "province": item.province, "shortName": item.short_name, "campuses": item.campuses.split("|") if item.campuses else []} for item in institutions],
-        "graduates": [{"id": item.id, "name": item.name, "institutionId": item.institution_id, "programId": item.program_id, "graduationYear": item.graduation_year, "employed": item.employed, "matched": item.matched, "occupation": item.occupation, "skillTags": normalize_skill_tags(item.skill_tags)} for item in graduates],
+        "graduates": [{"id": item.id, "name": item.name, "institutionId": item.institution_id, "programId": item.program_id, "graduationYear": item.graduation_year, "employed": item.employed, "matched": item.employed and item.matched, "occupation": item.occupation, "skillTags": normalize_skill_tags(item.skill_tags)} for item in graduates],
         "metrics": {
             "institutions": len(institutions), "programs": len(programs),
             "graduatePlacementRate": round(employed / len(graduates) * 100) if graduates else 0,
@@ -442,7 +442,7 @@ def graduates(user: dict = Depends(current_user), db: Session = Depends(get_db))
     require_roles(user, {"admin", "analyst", "institution"})
     ids = scoped_institution_ids(db, user)
     rows = db.query(Graduate).filter(Graduate.institution_id.in_(ids)).all()
-    return [{"id": row.id, "name": row.name, "institutionId": row.institution_id, "programId": row.program_id, "graduationYear": row.graduation_year, "employed": row.employed, "matched": row.matched, "occupation": row.occupation, "skillTags": normalize_skill_tags(row.skill_tags)} for row in rows]
+    return [{"id": row.id, "name": row.name, "institutionId": row.institution_id, "programId": row.program_id, "graduationYear": row.graduation_year, "employed": row.employed, "matched": row.employed and row.matched, "occupation": row.occupation, "skillTags": normalize_skill_tags(row.skill_tags)} for row in rows]
 
 
 @app.post("/api/graduates", status_code=201)
@@ -526,7 +526,7 @@ def tracer_matches(user: dict = Depends(current_user), db: Session = Depends(get
             "programId": graduate.program_id,
             "graduateOccupation": graduate.occupation,
             "reportedEmployed": graduate.employed,
-            "reportedDegreeMatched": graduate.matched,
+            "reportedDegreeMatched": graduate.employed and graduate.matched,
             "candidates": candidates,
         })
     return matches
@@ -901,6 +901,87 @@ def operations(user: dict = Depends(current_user), db: Session = Depends(get_db)
     }
 
 
+def project_deliverable_payload(row: ProjectDeliverable) -> dict:
+    return {
+        "id": row.id,
+        "category": row.category,
+        "title": row.title,
+        "description": row.description,
+        "ownerRole": row.owner_role,
+        "targetDate": row.target_date.isoformat() if row.target_date else None,
+        "status": row.status,
+        "evidenceReference": row.evidence_reference,
+        "notes": row.notes,
+        "updatedAt": row.updated_at.isoformat(),
+        "updatedBy": row.updated_by,
+    }
+
+
+@app.get("/api/project-deliverables")
+def list_project_deliverables(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    rows = db.query(ProjectDeliverable).order_by(ProjectDeliverable.category, ProjectDeliverable.title).all()
+    return [project_deliverable_payload(row) for row in rows]
+
+
+@app.post("/api/project-deliverables", status_code=201)
+def create_project_deliverable(
+    body: ProjectDeliverableCreate,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_roles(user, {"admin"})
+    if body.status in {"Submitted", "Verified"} and not body.evidence_reference.strip():
+        raise HTTPException(status_code=422, detail="Submitted or verified deliverables require an evidence reference")
+    actor = db.query(User).filter(User.id == user["id"]).first()
+    row = ProjectDeliverable(
+        id=f"deliverable-{uuid.uuid4().hex}",
+        **body.model_dump(),
+        updated_by=actor.name if actor else "Administrator",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    audit(db, user, "Created project deliverable", row.title)
+    return project_deliverable_payload(row)
+
+
+@app.patch("/api/project-deliverables/{deliverable_id}")
+def update_project_deliverable(
+    deliverable_id: str,
+    body: ProjectDeliverableUpdate,
+    user: dict = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    require_roles(user, {"admin"})
+    row = db.query(ProjectDeliverable).filter(ProjectDeliverable.id == deliverable_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Project deliverable not found")
+
+    updates = body.model_dump(exclude_unset=True)
+    for field in ("category", "title", "description", "owner_role"):
+        if field in updates and updates[field] is None:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+    if "status" in updates and updates["status"] is None:
+        raise HTTPException(status_code=422, detail="status cannot be null")
+    resulting_status = updates.get("status", row.status)
+    resulting_evidence = updates.get("evidence_reference", row.evidence_reference)
+    if resulting_status in {"Submitted", "Verified"} and not (resulting_evidence or "").strip():
+        raise HTTPException(status_code=422, detail="Submitted or verified deliverables require an evidence reference")
+
+    for field, value in updates.items():
+        if field in {"evidence_reference", "notes"}:
+            value = value or ""
+        setattr(row, field, value)
+    actor = db.query(User).filter(User.id == user["id"]).first()
+    row.updated_by = actor.name if actor else "Administrator"
+    row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(row)
+    audit(db, user, "Updated project deliverable", f"{row.title}: {row.status}")
+    return project_deliverable_payload(row)
+
+
 @app.patch("/api/compliance")
 def update_compliance(payload: dict, user: dict = Depends(current_user), db: Session = Depends(get_db)):
     require_roles(user, {"admin"})
@@ -1162,7 +1243,10 @@ def export_csv(kind: str, user: dict = Depends(current_user), db: Session = Depe
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()
     for row in rows:
-        writer.writerow({field: getattr(row, field) for field in fields})
+        values = {field: getattr(row, field) for field in fields}
+        if kind == "graduates":
+            values["matched"] = row.employed and row.matched
+        writer.writerow(values)
     audit(db, user, f"Exported {kind} CSV", f"{len(rows)} rows")
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{kind}.csv"'})
 
@@ -1175,7 +1259,8 @@ def summary_report(user: dict = Depends(current_user), db: Session = Depends(get
     graduates = db.query(Graduate).filter(Graduate.institution_id.in_(ids)).all()
     open_alerts = db.query(func.count(Alert.id)).join(Student, Alert.student_id == Student.id).filter(Student.institution_id.in_(ids), Alert.resolved.is_(False)).scalar() or 0
     employed = sum(1 for row in graduates if row.employed)
-    matched = sum(1 for row in graduates if row.matched)
+    matched = sum(1 for row in graduates if row.employed and row.matched)
+    deliverables = db.query(ProjectDeliverable).all()
     report = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "region": "Negros Island Region",
@@ -1186,6 +1271,10 @@ def summary_report(user: dict = Depends(current_user), db: Session = Depends(get
         "matchRate": round(matched / employed * 100, 1) if employed else 0,
         "programCount": len(programs),
         "openAlerts": open_alerts,
+        "projectDeliverableCount": len(deliverables),
+        "projectDeliverablesSubmitted": sum(row.status == "Submitted" for row in deliverables),
+        "projectDeliverablesVerified": sum(row.status == "Verified" for row in deliverables),
+        "projectDeliverablesBlocked": sum(row.status == "Blocked" for row in deliverables),
     }
     audit(db, user, "Generated summary report", "NIR pilot summary")
     return report
