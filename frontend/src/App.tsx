@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useState, type InputHTMLAttributes } from "react";
 
 type User = { id: string; email: string; name: string; role: string; institutionId?: string };
 type Institution = { id: string; name: string; province: string; shortName: string; campuses: string[] };
@@ -20,6 +20,36 @@ type Dashboard = {
 
 const configuredApi = (import.meta as ImportMeta & { env: { VITE_API_URL?: string } }).env.VITE_API_URL || "";
 const API = configuredApi && !configuredApi.startsWith("http") ? `https://${configuredApi}` : configuredApi;
+
+function PasswordInput({ className = "", ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="relative">
+      <input {...props} type={visible ? "text" : "password"} className={`${className} pr-11`} />
+      <button
+        type="button"
+        aria-label={visible ? "Hide password" : "Show password"}
+        aria-pressed={visible}
+        onClick={() => setVisible((current) => !current)}
+        className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 hover:text-slate-700"
+      >
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5">
+          {visible ? (
+            <>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8" />
+              <path strokeLinecap="round" strokeLinejoin="round" d="M9.9 5.2A10.8 10.8 0 0112 5c5.5 0 9 7 9 7a15.7 15.7 0 01-3 3.8M6.2 6.2C3.9 7.8 2 12 2 12s3.5 7 10 7a10.7 10.7 0 004.1-.8" />
+            </>
+          ) : (
+            <>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
+              <circle cx="12" cy="12" r="3" />
+            </>
+          )}
+        </svg>
+      </button>
+    </div>
+  );
+}
 
 function TablePanel({ title, headers, rows }: { title: string; headers: string[]; rows: string[][] }) {
   return (
@@ -357,7 +387,7 @@ export default function App() {
         <p className="text-xs font-bold uppercase tracking-wider text-blue-600">Negros Island Region HEI Network</p>
         <h1 className="mt-2 text-3xl font-bold">Graduate Supply &amp; Demand</h1>
         <label className="mt-6 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="username" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
-        <label className="mt-4 block text-sm font-semibold text-slate-600">Password<input name="password" type="password" autoComplete="current-password" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+        <label className="mt-4 block text-sm font-semibold text-slate-600">Password<PasswordInput name="password" autoComplete="current-password" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
         {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
         <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Sign in</button>
       </form>
@@ -418,7 +448,7 @@ export default function App() {
                 <p className="text-xs text-slate-600">Registrar accounts must be assigned to one institution and are limited to its records. Analysts and regional administrators are not institution-scoped. Students and graduates are records, not login accounts.</p>
                 <input name="name" required minLength={2} placeholder="Full name" className="rounded border p-2"/>
                 <input name="email" type="email" autoComplete="email" required placeholder="Email address" className="rounded border p-2"/>
-                <input name="password" required minLength={12} type="password" placeholder="Temporary password (12+ characters)" className="rounded border p-2"/>
+                <PasswordInput name="password" required minLength={12} placeholder="Temporary password (12+ characters)" className="rounded border p-2"/>
                 <select name="role" required value={newUserRole} onChange={(event) => { setNewUserRole(event.target.value); setNewUserInstitution(""); }} className="rounded border p-2">
                   <option value="institution">Institution registrar</option>
                   <option value="analyst">Labor analyst</option>
