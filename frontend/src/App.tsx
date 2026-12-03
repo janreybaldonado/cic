@@ -1,0 +1,447 @@
+import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+
+type User = { id: string; email: string; name: string; role: string; institutionId?: string };
+type Institution = { id: string; name: string; province: string; shortName: string; campuses: string[] };
+type Recommendation = { id: string; institutionId: string; name: string; category: string; enrollment: number; baseCapacity: number; demand: number; regionalDemandMean: number; regionalDemandStdDev: number; supplyDemandRatio: number; demandZ: number; recommendedCapacity: number; status: string; skillTags: string[]; skillDemandZ: number | null; matchedSkills: string[] };
+type LaborSignal = { id: number; occupation: string; category: string; vacancies: number; monthlyGrowth: number; province: string; source: string; reportingPeriod: string; sourceUrl: string; sourceType: string; skillTags: string[] };
+type Alert = { id: string; studentId: string; severity: string; message: string; resolved: boolean };
+type CapacityPlan = { id: string; programId: string; programName: string; institutionId: string; academicYear: string; term: string; proposedCapacity: number; approvedCapacity: number | null; status: string; rationale: string };
+type TracerMatch = { graduateId: string; graduateName: string; graduateOccupation: string; candidates: Array<{ occupation: string; province: string; vacancies: number; source: string; matchType: string; matchedSkills: string[]; reviewRequired: boolean }> };
+type Dashboard = {
+  zScoreAnalytics: { formula: string; metric: string; comparisonGroup: string; populationSize: number; mean: number; standardDeviation: number; method: string };
+  skillZScoreAnalytics: { formula: string; comparisonGroup: string; populationSize: number; mean: number; standardDeviation: number; method: string; skills: Array<{ skill: string; vacancies: number; zScore: number }> };
+  institutions: Institution[];
+  graduates: Array<{ id: string; name: string; institutionId: string; programId: string; occupation: string; matched: boolean; skillTags: string[] }>;
+  metrics: { institutions: number; programs: number; graduatePlacementRate: number; graduateMatchRate: number; atRiskStudents: number; openAlerts: number };
+  recommendations: Recommendation[];
+  laborSignals: LaborSignal[];
+  alerts: Alert[];
+};
+
+const configuredApi = (import.meta as ImportMeta & { env: { VITE_API_URL?: string } }).env.VITE_API_URL || "";
+const API = configuredApi && !configuredApi.startsWith("http") ? `https://${configuredApi}` : configuredApi;
+
+function TablePanel({ title, headers, rows }: { title: string; headers: string[]; rows: string[][] }) {
+  return (
+    <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+      {title && <div className="border-b border-slate-200 px-5 py-4"><h3 className="font-bold">{title}</h3></div>}
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead className="bg-slate-50 text-xs uppercase text-slate-500"><tr>{headers.map((h) => <th className="px-4 py-3" key={h}>{h}</th>)}</tr></thead>
+          <tbody>{rows.map((row, i) => <tr className="border-t border-slate-100" key={i}>{row.map((cell, j) => <td className="px-4 py-3" key={j}>{cell}</td>)}</tr>)}</tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function DashboardView({ dashboard, onScan, onResolve }: { dashboard: Dashboard; onScan: () => Promise<void>; onResolve: (id: string) => Promise<void> }) {
+  const metrics = [
+    ["HEI Institutions", dashboard.metrics.institutions],
+    ["Degree Programs", dashboard.metrics.programs],
+    ["Graduate Placement", `${dashboard.metrics.graduatePlacementRate}%`],
+    ["Degree Match", `${dashboard.metrics.graduateMatchRate}%`],
+    ["At-Risk Students", dashboard.metrics.atRiskStudents],
+    ["Open Alerts", dashboard.metrics.openAlerts],
+  ];
+  return (
+    <>
+      <div className="mb-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+        {metrics.map(([label, value]) => <article key={String(label)} className="rounded-xl border border-slate-200 bg-white p-4"><span className="text-xs text-slate-500">{label}</span><strong className="mt-2 block text-2xl">{value}</strong></article>)}
+      </div>
+      <div className="mb-4 grid gap-4 xl:grid-cols-[1.5fr_1fr]">
+        <TablePanel title="Enrollment recommendations" headers={["Program", "Supply/Demand", "Z-score", "Recommended", "Action"]} rows={dashboard.recommendations.map((row) => [row.name, String(row.supplyDemandRatio), String(row.demandZ), String(row.recommendedCapacity), row.status])} />
+        <section className="rounded-xl border border-slate-200 bg-white"><div className="border-b border-slate-200 px-5 py-4"><h3 className="font-bold">Top labor signals</h3></div>{dashboard.laborSignals.slice(0, 5).map((signal) => <div key={signal.id} className="flex justify-between border-t border-slate-100 px-5 py-3"><div><strong className="text-sm">{signal.occupation}</strong><p className="text-xs text-slate-500">{signal.province}</p></div><strong className="text-emerald-600">{signal.vacancies}</strong></div>)}</section>
+      </div>
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4"><h3 className="font-bold">Open retention alerts</h3><button onClick={onScan} className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-bold">Run retention scan</button></div>
+        <div className="divide-y divide-slate-100">{dashboard.alerts.filter((alert) => !alert.resolved).map((alert) => <div className="flex items-center justify-between gap-4 px-5 py-3 text-sm" key={alert.id}><div><strong>{alert.studentId}</strong><span className="ml-3 text-slate-500">{alert.severity}</span><p>{alert.message}</p></div><button onClick={() => onResolve(alert.id)} className="rounded-lg border border-slate-200 px-3 py-2">Resolve</button></div>)}</div>
+      </section>
+    </>
+  );
+}
+
+function ZScoreView({ dashboard }: { dashboard: Dashboard }) {
+  const { zScoreAnalytics: analytics, recommendations } = dashboard;
+  const zLabel = (score: number) => score >= 1 ? "Above dataset mean" : score <= -1 ? "Below dataset mean" : "Near dataset mean";
+  return (
+    <div className="space-y-4">
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <p className="text-xs font-bold uppercase tracking-wider text-blue-600">Regional standardization</p>
+        <h3 className="mt-1 text-lg font-bold">Program demand Z-score analytics</h3>
+        <p className="mt-2 text-sm text-slate-600">Each program is compared against all currently configured NIR programs, including when viewing a single institution. These results represent the region only when participating institutions' data is complete and current.</p>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[["Formula", analytics.formula], ["Comparison group", analytics.comparisonGroup], ["Programs analyzed", String(analytics.populationSize)], ["Configured mean demand (μ)", String(analytics.mean)], ["Std. deviation (σ)", String(analytics.standardDeviation)], ["Calculation method", analytics.method]].map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3"><span className="block text-xs text-slate-500">{label}</span><strong className="mt-1 block text-sm">{value}</strong></div>)}
+        </div>
+        <p className="mt-3 text-xs text-slate-500">Interpretation: positive scores indicate demand above the configured dataset mean; negative scores indicate below. A score of 0 is at the mean.</p>
+      </section>
+      <TablePanel title="Standardized demand by degree program" headers={["Program","Institution","Demand (x)","Configured mean (μ)","Difference (x−μ)","Z-score","Interpretation","Intake recommendation"]} rows={recommendations.map((row) => [row.name,row.institutionId.toUpperCase(),String(row.demand),String(row.regionalDemandMean),String(Number((row.demand-row.regionalDemandMean).toFixed(2))),row.demandZ.toFixed(2),zLabel(row.demandZ),`${row.recommendedCapacity} · ${row.status}`])} />
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <h3 className="font-bold">Skill-demand normalization</h3>
+        <p className="mt-1 text-sm text-slate-600">{dashboard.skillZScoreAnalytics.method}. Scores use only skill tags explicitly supplied on NIR program and labor-signal records; unmapped programs remain unscored.</p>
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+          {[["Matched skills", String(dashboard.skillZScoreAnalytics.populationSize)], ["Mean vacancies per skill", String(dashboard.skillZScoreAnalytics.mean)], ["Standard deviation", String(dashboard.skillZScoreAnalytics.standardDeviation)]].map(([label, value]) => <div key={label} className="rounded bg-slate-50 p-3"><span className="block text-xs text-slate-500">{label}</span><strong>{value}</strong></div>)}
+        </div>
+        <TablePanel title="" headers={["Skill","Vacancies","Skill Z-score"]} rows={dashboard.skillZScoreAnalytics.skills.map((skill) => [skill.skill,String(skill.vacancies),skill.zScore.toFixed(2)])} />
+        <TablePanel title="" headers={["Program","Tags","Matched tags","Mean skill Z-score"]} rows={recommendations.map((row) => [row.name,row.skillTags.join(", ") || "No tags entered",row.matchedSkills.join(", ") || "No mapped labor skills",row.skillDemandZ === null ? "Not scored" : row.skillDemandZ.toFixed(2)])} />
+      </section>
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <h3 className="mb-4 font-bold">Configured dataset demand position (Z-score scale)</h3>
+        <div className="mb-2 flex justify-between text-xs text-slate-500"><span>−3σ lower demand</span><span>Mean (0)</span><span>+3σ higher demand</span></div>
+        <div className="space-y-3">{recommendations.map((row) => {
+          const position = Math.max(0, Math.min(100, ((row.demandZ + 3) / 6) * 100));
+          return <div key={row.id} className="grid grid-cols-[minmax(120px,220px)_1fr_48px] items-center gap-3 text-sm">
+            <span className="truncate">{row.name}</span>
+            <div className="relative h-3 rounded-full bg-gradient-to-r from-amber-100 via-slate-100 to-blue-100"><span className="absolute top-[-3px] h-[18px] w-[3px] rounded bg-slate-400" style={{left:"50%"}}/><span className="absolute top-[-4px] h-5 w-2 -translate-x-1/2 rounded bg-blue-600" style={{left:`${position}%`}}/></div>
+            <strong className="text-right">{row.demandZ.toFixed(2)}</strong>
+          </div>;
+        })}</div>
+      </section>
+    </div>
+  );
+}
+
+export default function App() {
+  const [token, setToken] = useState(localStorage.getItem("nirToken") || "");
+  const [user, setUser] = useState<User | null>(JSON.parse(localStorage.getItem("nirUser") || "null"));
+  const [dashboard, setDashboard] = useState<Dashboard | null>(null);
+  const [students, setStudents] = useState<Array<{ id: string; name: string; institutionId: string; yearLevel: number; gpa: number; attendance: number; milestones: number; status: string; notificationConsent: boolean }>>([]);
+  const [operations, setOperations] = useState<{ institutions: Institution[]; integrations: Array<{ name: string; status: string; mode: string }>; compliance: Record<string, string>; dataCounts: Record<string, number> } | null>(null);
+  const [users, setUsers] = useState<Array<{id:string;email:string;name:string;role:string;institutionId:string|null}>>([]);
+  const [audit, setAudit] = useState<Array<{ id: number; actor: string; role: string; action: string; details: string }>>([]);
+  const [report, setReport] = useState<Record<string, unknown> | null>(null);
+  const [capacityPlans, setCapacityPlans] = useState<CapacityPlan[]>([]);
+  const [tracerMatches, setTracerMatches] = useState<TracerMatch[]>([]);
+  const [notifications, setNotifications] = useState<Array<{ id: string; studentId: string; channel: string; status: string; result: string; attemptCount: number; createdAt: string }>>([]);
+  const [newUserRole, setNewUserRole] = useState("institution");
+  const [newUserInstitution, setNewUserInstitution] = useState("");
+  const [view, setView] = useState("Dashboard");
+  const [loginError, setLoginError] = useState("");
+  const [actionError, setActionError] = useState("");
+
+  async function api(path: string, options: RequestInit = {}) {
+    const response = await fetch(`${API}${path}`, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) },
+    });
+    const body = response.status === 204 ? null : await response.json();
+    if (!response.ok) throw new Error(body?.detail || "Request failed");
+    return body;
+  }
+
+  async function refresh() {
+    if (!token) return;
+    try {
+      const data = await api("/api/dashboard");
+      setDashboard(data);
+      if (user?.role === "admin" || user?.role === "institution") setStudents(await api("/api/students"));
+      setOperations(await api("/api/operations"));
+      setReport(await api("/api/reports/summary"));
+      setCapacityPlans(await api("/api/capacity/plans"));
+      setTracerMatches(await api("/api/tracer/matches"));
+      if (user?.role === "admin" || user?.role === "institution") setNotifications(await api("/api/notifications"));
+      if (user?.role === "admin") {
+        setAudit(await api("/api/audit"));
+        setUsers(await api("/api/users"));
+      }
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  useEffect(() => { refresh(); }, [token, user?.role]);
+
+  async function login(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      const body = await api("/api/auth/login", { method: "POST", body: JSON.stringify({ email: form.get("email"), password: form.get("password") }) });
+      localStorage.setItem("nirToken", body.token);
+      localStorage.setItem("nirUser", JSON.stringify(body.user));
+      setToken(body.token);
+      setUser(body.user);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Login failed");
+    }
+  }
+
+  async function runRetentionScan() {
+    await api("/api/alerts/run", { method: "POST", body: "{}" });
+    await refresh();
+  }
+  async function resolveAlert(id: string) {
+    await api(`/api/alerts/${id}`, { method: "PATCH", body: JSON.stringify({ resolved: true }) });
+    await refresh();
+  }
+  async function addLaborSignal(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    await api("/api/labor-signals", { method: "POST", body: JSON.stringify({ occupation: form.get("occupation"), category: form.get("category"), province: form.get("province"), source: form.get("source"), reporting_period: form.get("reporting_period"), source_url: form.get("source_url"), vacancies: Number(form.get("vacancies")), monthly_growth: Number(form.get("monthlyGrowth")), skill_tags: form.get("skill_tags") }) });
+    formElement.reset();
+    await refresh();
+  }
+  async function addStudent(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/api/students", { method: "POST", body: JSON.stringify({
+      id: form.get("id"), name: form.get("name"),
+      institution_id: form.get("institution_id"), program_id: form.get("program_id"),
+      year_level: Number(form.get("year_level")), gpa: Number(form.get("gpa")),
+      attendance: Number(form.get("attendance")), milestones: Number(form.get("milestones")),
+      status: "Healthy",
+      contact_email: form.get("contact_email") || null,
+      contact_phone: form.get("contact_phone") || null,
+      notification_consent: form.get("notification_consent") === "on",
+    }) });
+    event.currentTarget.reset();
+    await refresh();
+  }
+  async function addGraduate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/api/graduates", { method: "POST", body: JSON.stringify({
+      id: form.get("id"), name: form.get("name"),
+      institution_id: form.get("institution_id"), program_id: form.get("program_id"),
+      graduation_year: Number(form.get("graduation_year")),
+      employed: form.get("employed") === "on", matched: form.get("matched") === "on",
+      occupation: form.get("occupation"), skill_tags: form.get("skill_tags"),
+    }) });
+    event.currentTarget.reset();
+    await refresh();
+  }
+  async function importCsv(kind: "students" | "graduates", event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const result = await api(`/api/import/${kind}`, { method: "POST", body: JSON.stringify({ csv: await file.text() }) });
+      window.alert(`Imported ${result.imported} ${kind} records.`);
+      await refresh();
+    } finally {
+      input.value = "";
+    }
+  }
+  async function importLaborSignalsCsv(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    const confirmed = window.confirm("This CSV must be a complete snapshot for one source and one reporting period. It replaces that source's prior uploaded snapshot and removes previously uploaded rows omitted from the file. Manual and feed records are not removed. Continue?");
+    if (!confirmed) {
+      input.value = "";
+      return;
+    }
+    try {
+      const result = await api("/api/import/labor-signals", { method: "POST", body: JSON.stringify({ csv: await file.text() }) });
+      window.alert(`Labor snapshot saved: ${result.imported} inserted, ${result.updated} updated, ${result.removed} prior uploaded rows removed. Uploaded data is not independently verified.`);
+      await refresh();
+    } finally {
+      input.value = "";
+    }
+  }
+  function downloadLaborSignalTemplate() {
+    const blob = new Blob(["occupation,category,vacancies,province,source,reporting_period,monthly_growth,skill_tags,source_url\r\n"], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "labor-signals-template.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  async function exportCsv(kind: "students" | "graduates") {
+    const response = await fetch(`${API}/api/export/${kind}.csv`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) throw new Error("CSV export failed");
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${kind}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  async function syncFeed(provider: "dole" | "peso" | "deped" | "philjobnet" | "industry") {
+    await api(`/api/integrations/sync/${provider}`, { method: "POST" });
+    await refresh();
+  }
+  async function updateCompliance(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const update = Object.fromEntries(form.entries());
+    await api("/api/compliance", { method: "PATCH", body: JSON.stringify(update) });
+    await refresh();
+  }
+  async function addInstitution(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/api/institutions", { method: "POST", body: JSON.stringify({
+      id: form.get("id"), name: form.get("name"), province: form.get("province"),
+      short_name: form.get("short_name"), campuses: String(form.get("campuses") || "").split(",").map((name) => name.trim()).filter(Boolean),
+    }) });
+    event.currentTarget.reset();
+    await refresh();
+  }
+  async function addProgram(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/api/programs", { method: "POST", body: JSON.stringify({
+      id: form.get("id"), institution_id: form.get("institution_id"), name: form.get("name"),
+      category: form.get("category"), graduates: Number(form.get("graduates")), employed: Number(form.get("employed")),
+      underemployed: Number(form.get("underemployed")), enrollment: Number(form.get("enrollment")),
+      base_capacity: Number(form.get("base_capacity")), demand: Number(form.get("demand")), skill_tags: form.get("skill_tags"),
+    }) });
+    event.currentTarget.reset();
+    await refresh();
+  }
+  async function addUser(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    const role = String(form.get("role"));
+    await api("/api/users", { method: "POST", body: JSON.stringify({
+      email: form.get("email"), password: form.get("password"), name: form.get("name"),
+      role, institution_id: role === "institution" ? form.get("institution_id") || null : null,
+    }) });
+    formElement.reset();
+    setNewUserRole("institution");
+    setNewUserInstitution("");
+    await refresh();
+  }
+  async function removeUser(id: string) {
+    if (!window.confirm("Remove this account?")) return;
+    await api(`/api/users/${id}`, { method: "DELETE" });
+    await refresh();
+  }
+  async function generateCapacityPlan(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/api/capacity/plans/generate", { method: "POST", body: JSON.stringify({ academic_year: form.get("academic_year"), term: form.get("term") }) });
+    await refresh();
+  }
+  async function approveCapacityPlan(plan: CapacityPlan) {
+    await api(`/api/capacity/plans/${plan.id}`, { method: "PATCH", body: JSON.stringify({ approved_capacity: plan.proposedCapacity }) });
+    await refresh();
+  }
+  async function retryNotifications() {
+    await api("/api/notifications/retry", { method: "POST", body: "{}" });
+    await refresh();
+  }
+  async function updateProgramSkills(event: FormEvent<HTMLFormElement>, programId: string) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api(`/api/programs/${programId}/skills`, { method: "PATCH", body: JSON.stringify({ skill_tags: form.get("skill_tags") }) });
+    await refresh();
+  }
+  function showActionError(error: unknown) {
+    setActionError(error instanceof Error ? error.message : "The requested action failed.");
+  }
+  function logout() {
+    localStorage.removeItem("nirToken");
+    localStorage.removeItem("nirUser");
+    setToken("");
+    setUser(null);
+  }
+  function downloadReport() {
+    if (!report) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "nir-pilot-summary-report.json";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  if (!token || !user) return (
+    <main className="min-h-screen grid place-items-center bg-gradient-to-br from-blue-50 via-slate-50 to-emerald-50 p-4">
+      <form onSubmit={login} className="w-full max-w-md rounded-2xl bg-white p-8 shadow-xl">
+        <div className="mb-6 grid h-14 w-14 place-items-center rounded-xl bg-navy text-sm font-bold text-white">NIR</div>
+        <p className="text-xs font-bold uppercase tracking-wider text-blue-600">Negros Island Region HEI Network</p>
+        <h1 className="mt-2 text-3xl font-bold">Graduate Supply &amp; Demand</h1>
+        <label className="mt-6 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="username" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+        <label className="mt-4 block text-sm font-semibold text-slate-600">Password<input name="password" type="password" autoComplete="current-password" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+        {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
+        <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Sign in</button>
+      </form>
+    </main>
+  );
+
+  const nav = ["Dashboard", "Z-Score Analytics", "Enrollment Capacity", ...(user.role !== "analyst" ? ["Retention"] : []), "Graduate Tracer", "Labor Signals", "Pilot Operations", "Reports", ...(user.role === "admin" ? ["Audit Log"] : [])];
+  return (
+    <div className="min-h-screen bg-slate-100 md:grid md:grid-cols-[230px_1fr]">
+      <aside className="bg-navy p-4 text-white md:flex md:min-h-screen md:flex-col">
+        <div className="flex items-center gap-3 px-2 pb-7"><div className="grid h-11 w-11 place-items-center rounded-xl bg-blue text-xs font-bold">NIR</div><div><strong>GSDS</strong><p className="text-xs text-slate-400">Negros Island Region</p></div></div>
+        <nav className="grid gap-1">{nav.map((item) => <button key={item} onClick={() => setView(item)} className={`rounded-lg px-3 py-3 text-left text-sm ${view === item ? "bg-slate-700" : "text-slate-300"}`}>{item}</button>)}</nav>
+        <button onClick={logout} className="mt-6 rounded-lg border border-slate-600 px-3 py-2 text-sm md:mt-auto">Sign out</button>
+      </aside>
+      <main>
+        <header className="flex h-20 items-center justify-between border-b border-slate-200 bg-white px-5 md:px-8"><div><p className="text-xs font-bold uppercase tracking-wider text-blue-600">Analytics workspace</p><h2 className="mt-1 text-xl font-bold">{view}</h2></div><div className="text-right"><strong className="block text-sm">{user.name}</strong><span className="text-xs text-slate-500">{user.role}</span></div></header>
+        <div className="p-4 md:p-8">
+          {actionError && <div role="alert" className="mb-4 flex justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{actionError}<button onClick={() => setActionError("")}>Dismiss</button></div>}
+          {view === "Dashboard" && dashboard && <DashboardView dashboard={dashboard} onScan={runRetentionScan} onResolve={resolveAlert} />}
+          {view === "Z-Score Analytics" && dashboard && <ZScoreView dashboard={dashboard} />}
+          {view === "Enrollment Capacity" && dashboard && <div className="space-y-4">
+            {user.role === "admin" && <form onSubmit={(event) => generateCapacityPlan(event).catch(showActionError)} className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4"><div><label className="block text-xs text-slate-500">Academic year</label><input name="academic_year" required pattern="[0-9]{4}-[0-9]{4}" placeholder="2026-2027" defaultValue="2026-2027" className="rounded border p-2"/></div><div><label className="block text-xs text-slate-500">Term</label><select name="term" className="rounded border p-2"><option>1st Semester</option><option>2nd Semester</option><option>Summer</option></select></div><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Generate regional cap proposals</button></form>}
+            <TablePanel title="Program capacity analysis" headers={["Institution / Program","Enrollment","Base capacity","Demand","Recommended","Demand Z-score","Skill Z-score","Action"]} rows={dashboard.recommendations.map((row) => [row.name,String(row.enrollment),String(row.baseCapacity),String(row.demand),String(row.recommendedCapacity),String(row.demandZ),row.skillDemandZ === null ? "Not scored" : String(row.skillDemandZ),row.status])} />
+            <TablePanel title="Academic-term capacity plans" headers={["Program","Academic year","Term","Proposed","Approved","Status","Decision"]} rows={capacityPlans.map((plan) => [plan.programName,plan.academicYear,plan.term,String(plan.proposedCapacity),plan.approvedCapacity === null ? "—" : String(plan.approvedCapacity),plan.status,user.role === "admin" && plan.status !== "Approved" ? "Approve proposal" : "—"])} />
+            {user.role === "admin" && <div className="flex flex-wrap gap-2">{capacityPlans.filter((plan) => plan.status !== "Approved").map((plan) => <button key={plan.id} onClick={() => approveCapacityPlan(plan).catch(showActionError)} className="rounded border border-blue-200 bg-white px-3 py-2 text-sm text-blue-700">Approve {plan.programName} ({plan.proposedCapacity})</button>)}</div>}
+            {capacityPlans.length > 0 && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-2 font-bold">Recommendation method and limits</h3><p className="text-sm text-slate-600">Proposals use regional program-demand Z-scores, graduate employment rate, and the documented bounded adjustment formula. Approval is an explicit administrator decision; this tool does not silently change registrar enrollment records. Review the rationale and validate policy thresholds with CHED/NIR stakeholders before adoption.</p>{capacityPlans.slice(0, 3).map((plan) => <p key={plan.id} className="mt-2 text-xs text-slate-500">{plan.programName}: {plan.rationale}</p>)}</section>}
+          </div>}
+          {view === "Retention" && dashboard && user.role !== "analyst" && <div className="space-y-4">
+            <form onSubmit={(event) => addStudent(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+              <input name="id" required placeholder="Student ID" className="rounded border p-2" /><input name="name" required placeholder="Full name" className="rounded border p-2" />
+              {user.role === "admin" ? <select name="institution_id" required className="rounded border p-2"><option value="">Select institution</option>{dashboard.institutions.map((item) => <option key={item.id} value={item.id}>{item.shortName}</option>)}</select> : <input name="institution_id" type="hidden" value={user.institutionId || ""} readOnly />}
+              <select name="program_id" required className="rounded border p-2"><option value="">Select program</option>{dashboard.recommendations.filter((item) => user.role === "admin" || item.institutionId === user.institutionId).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+              <input name="year_level" required type="number" min="1" max="8" placeholder="Year level" className="rounded border p-2" /><input name="gpa" required type="number" min="1" max="5" step="0.1" placeholder="GPA" className="rounded border p-2" /><input name="attendance" required type="number" min="0" max="100" placeholder="Attendance %" className="rounded border p-2" /><input name="milestones" required type="number" min="0" placeholder="Milestones completed" className="rounded border p-2" />
+              <input name="contact_email" type="email" placeholder="Student email (optional)" className="rounded border p-2" /><input name="contact_phone" type="tel" placeholder="Student phone (optional)" className="rounded border p-2" /><label className="flex items-center gap-2 text-sm"><input name="notification_consent" type="checkbox" />Consented to SMS/email alerts</label>
+              <button className="rounded-lg bg-blue px-4 py-2 font-bold text-white md:col-span-4">Add student record</button>
+            </form>
+            <div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import students CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importCsv("students", event).catch(showActionError)} /></label><button onClick={() => exportCsv("students").catch(showActionError)} className="rounded-lg border bg-white px-4 py-2 text-sm">Export students CSV</button><button onClick={() => runRetentionScan().catch(showActionError)} className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Run retention scan</button></div>
+            <TablePanel title="Retention monitoring" headers={["Student","Institution","Year","GPA","Attendance","Milestones","Status","Alert consent"]} rows={students.map((row) => [row.name,row.institutionId,String(row.yearLevel),String(row.gpa),`${row.attendance}%`,`${row.milestones}/5`,row.status,row.notificationConsent ? "Yes" : "No"])} />
+          </div>}
+          {view === "Graduate Tracer" && dashboard && <div className="space-y-4"><div className="grid gap-4 md:grid-cols-3"><article className="rounded-xl border border-slate-200 bg-white p-5"><span className="text-sm text-slate-500">Employment rate</span><strong className="mt-2 block text-3xl">{dashboard.metrics.graduatePlacementRate}%</strong></article><article className="rounded-xl border border-slate-200 bg-white p-5"><span className="text-sm text-slate-500">Degree match</span><strong className="mt-2 block text-3xl">{dashboard.metrics.graduateMatchRate}%</strong></article></div>{user.role !== "analyst" && <form onSubmit={(event) => addGraduate(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4">
+            <input name="id" required placeholder="Graduate record ID" className="rounded border p-2" /><input name="name" required placeholder="Graduate name" className="rounded border p-2" />
+            {user.role === "admin" ? <select name="institution_id" required className="rounded border p-2"><option value="">Select institution</option>{dashboard.institutions.map((item) => <option key={item.id} value={item.id}>{item.shortName}</option>)}</select> : <input name="institution_id" type="hidden" value={user.institutionId || ""} readOnly />}
+            <select name="program_id" required className="rounded border p-2"><option value="">Select program</option>{dashboard.recommendations.filter((item) => user.role === "admin" || item.institutionId === user.institutionId).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+            <input name="graduation_year" required type="number" min="1950" max="2100" placeholder="Graduation year" className="rounded border p-2" /><input name="occupation" required placeholder="Current occupation" className="rounded border p-2" /><input name="skill_tags" placeholder="Skills (comma separated)" className="rounded border p-2" /><label className="p-2"><input name="employed" type="checkbox" className="mr-2"/>Employed</label><label className="p-2"><input name="matched" type="checkbox" className="mr-2"/>Degree matched</label>
+            <button className="rounded-lg bg-blue px-4 py-2 font-bold text-white md:col-span-4">Add graduate record</button>
+          </form>}<div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import graduates CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importCsv("graduates", event).catch(showActionError)} /></label><button onClick={() => exportCsv("graduates").catch(showActionError)} className="rounded-lg border bg-white px-4 py-2 text-sm">Export graduates CSV</button></div><TablePanel title="Graduate outcomes" headers={["Graduate","Institution","Program","Occupation","Skills","Degree matched"]} rows={dashboard.graduates.map((row) => [row.name,row.institutionId,dashboard.recommendations.find((program) => program.id === row.programId)?.name || row.programId,row.occupation,row.skillTags.join(", ") || "—",row.matched ? "Yes" : "No"])} /><TablePanel title="Potential job-registry matches (review required)" headers={["Graduate","Reported occupation","Vacancy","Region","Match basis","Source"]} rows={tracerMatches.flatMap((row) => row.candidates.map((candidate) => [row.graduateName,row.graduateOccupation,candidate.occupation,`${candidate.province} · ${candidate.vacancies}`,candidate.matchType === "skills" ? candidate.matchedSkills.join(", ") : "Exact occupation",candidate.source]))} /></div>}
+          {view === "Labor Signals" && dashboard && <div className="space-y-4">
+            {(user.role === "admin" || user.role === "analyst") && <form onSubmit={(event) => addLaborSignal(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-3 lg:grid-cols-5">{["occupation","category","province","source"].map((name) => <input key={name} name={name} required placeholder={name} className="rounded-lg border border-slate-200 px-3 py-2" />)}<input name="reporting_period" required placeholder="Reporting period (e.g. 2025-Q4)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="source_url" type="url" placeholder="Source URL (optional)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="skill_tags" placeholder="Skill tags (comma separated)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="vacancies" required min="0" type="number" placeholder="Vacancies" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="monthlyGrowth" required type="number" step="0.1" placeholder="Growth %" className="rounded-lg border border-slate-200 px-3 py-2" /><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white lg:col-span-5">Add signal</button></form>}
+            {(user.role === "admin" || user.role === "analyst") && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Import aggregated labor data</h3><p className="my-2 text-sm text-slate-600">Use one complete snapshot per source and reporting period. Re-importing replaces that source's previous uploaded snapshot, including removing omitted uploaded rows. Do not include personal data. Upload provenance does not certify that a source is official or approved.</p><div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import labor signals CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importLaborSignalsCsv(event).catch(showActionError)} /></label><button onClick={downloadLaborSignalTemplate} className="rounded-lg border bg-white px-4 py-2 text-sm">Download CSV template</button></div></section>}
+            <TablePanel title="Labor demand signals" headers={["Occupation","Category","Province","Source","Reporting period","Provenance","Source URL","Vacancies","Growth","Skill tags"]} rows={dashboard.laborSignals.map((row) => [row.occupation,row.category,row.province,row.source,row.reportingPeriod,row.sourceType,row.sourceUrl || "—",String(row.vacancies),`${row.monthlyGrowth}%`,row.skillTags.join(", ") || "—"])} />
+          </div>}
+          {view === "Pilot Operations" && operations && <div className="space-y-4">
+            {user.role === "admin" && <div className="grid gap-4 lg:grid-cols-2">
+              <form onSubmit={(event) => addInstitution(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Register NIR institution</h3><input name="id" required placeholder="Institution ID (e.g. newhei)" className="rounded border p-2"/><input name="name" required placeholder="Institution name" className="rounded border p-2"/><input name="short_name" required placeholder="Short name" className="rounded border p-2"/><input name="province" required placeholder="Province" className="rounded border p-2"/><input name="campuses" placeholder="Campuses, comma separated" className="rounded border p-2"/><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Add institution</button></form>
+              <form onSubmit={(event) => addProgram(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Register degree program</h3><input name="id" required placeholder="Program ID (e.g. bsxyz)" className="rounded border p-2"/><select name="institution_id" required className="rounded border p-2"><option value="">Select institution</option>{operations.institutions.map((item) => <option key={item.id} value={item.id}>{item.shortName}</option>)}</select><input name="name" required placeholder="Program name" className="rounded border p-2"/><input name="category" required placeholder="Field/category" className="rounded border p-2"/><input name="skill_tags" placeholder="Skill tags (comma separated)" className="rounded border p-2"/><div className="grid grid-cols-2 gap-2">{["graduates","employed","underemployed","enrollment","base_capacity","demand"].map((name) => <input key={name} name={name} required type="number" min="0" placeholder={name.replace("_"," ")} className="rounded border p-2"/>)}</div><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Add program</button></form>
+              <form onSubmit={(event) => addUser(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4">
+                <h3 className="font-bold">Create pilot account</h3>
+                <p className="text-xs text-slate-600">Registrar accounts must be assigned to one institution and are limited to its records. Analysts and regional administrators are not institution-scoped. Students and graduates are records, not login accounts.</p>
+                <input name="name" required minLength={2} placeholder="Full name" className="rounded border p-2"/>
+                <input name="email" type="email" autoComplete="email" required placeholder="Email address" className="rounded border p-2"/>
+                <input name="password" required minLength={12} type="password" placeholder="Temporary password (12+ characters)" className="rounded border p-2"/>
+                <select name="role" required value={newUserRole} onChange={(event) => { setNewUserRole(event.target.value); setNewUserInstitution(""); }} className="rounded border p-2">
+                  <option value="institution">Institution registrar</option>
+                  <option value="analyst">Labor analyst</option>
+                  <option value="admin">Regional administrator</option>
+                </select>
+                <select name="institution_id" value={newUserInstitution} onChange={(event) => setNewUserInstitution(event.target.value)} required={newUserRole === "institution"} disabled={newUserRole !== "institution"} className="rounded border p-2 disabled:bg-slate-100 disabled:text-slate-500">
+                  <option value="">{newUserRole === "institution" ? "Select institution (required)" : "No institution assignment"}</option>
+                  {operations.institutions.map((item) => <option key={item.id} value={item.id}>{item.shortName}</option>)}
+                </select>
+                <button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Create account</button>
+              </form>
+            </div>}
+            <TablePanel title="HEI institutions and campuses" headers={["Institution","Province","Campuses"]} rows={operations.institutions.map((row) => [row.name,row.province,row.campuses.join(", ")])} />
+            {user.role === "admin" && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Maintain NIR program skill tags</h3><p className="mb-3 text-xs text-slate-500">Use an agreed vocabulary; tags are matched exactly after case and separator normalization.</p><div className="space-y-2">{dashboard?.recommendations.map((program) => <form key={program.id} onSubmit={(event) => updateProgramSkills(event, program.id).catch(showActionError)} className="grid gap-2 sm:grid-cols-[1fr_2fr_auto]"><label className="self-center text-sm">{program.name}</label><input name="skill_tags" defaultValue={program.skillTags.join(", ")} placeholder="Comma-separated skill tags" className="rounded border p-2 text-sm"/><button className="rounded border px-3 py-2 text-sm">Save tags</button></form>)}</div></section>}
+            {(user.role === "admin" || user.role === "institution") && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white"><div className="flex items-center justify-between border-b px-4 py-3"><h3 className="font-bold">Student alert deliveries</h3>{user.role === "admin" && <button onClick={() => retryNotifications().catch(showActionError)} className="rounded border px-3 py-1 text-sm">Retry pending/failed</button>}</div><TablePanel title="" headers={["Student record","Channel","Status","Provider result","Attempts","Created"]} rows={notifications.map((item) => [item.studentId,item.channel,item.status,item.result,String(item.attemptCount),new Date(item.createdAt).toLocaleString()])} /></section>}
+            <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-3 font-bold">Authorized external feeds</h3><div className="grid gap-3 md:grid-cols-2">{operations.integrations.map((row) => {const provider = row.name.includes("DOLE") ? "dole" : row.name.includes("PESO") ? "peso" : row.name.includes("DepEd") ? "deped" : row.name.includes("PhilJobNet") ? "philjobnet" : row.name.includes("Industry") ? "industry" : null; return <div key={row.name} className="rounded-lg border border-slate-100 p-3"><strong>{row.name}</strong><p className="text-sm text-slate-600">{row.status} · {row.mode}</p>{user.role !== "institution" && provider && <button onClick={() => syncFeed(provider).catch(showActionError)} className="mt-2 rounded border px-3 py-1 text-sm">Sync {provider} feed</button>}</div>;})}</div></section>
+            {user.role === "admin" && <form onSubmit={(event) => updateCompliance(event).catch(showActionError)} className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-1 font-bold">Compliance checklist tracker</h3><p className="mb-3 text-xs text-amber-700">Status tracking only. Selecting “Approved” does not grant IRB, privacy, security, or agency approval.</p><div className="grid gap-3 sm:grid-cols-2">{Object.entries(operations.compliance).map(([key,value]) => <label key={key} className="text-sm">{key}<select name={key} defaultValue={value} className="mt-1 block w-full rounded border p-2">{["Pending","In progress","Approved","Prepared","Draft"].map((option) => <option key={option}>{option}</option>)}</select></label>)}</div><button className="mt-3 rounded-lg bg-blue px-4 py-2 font-bold text-white">Save compliance statuses</button></form>}
+            {user.role === "admin" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white"><div className="border-b px-4 py-3 font-bold">User accounts</div>{users.map((account) => <div key={account.id} className="flex items-center justify-between border-t px-4 py-3 text-sm"><div><strong>{account.name}</strong><span className="ml-2 text-slate-500">{account.email} · {account.role}{account.institutionId ? ` · ${account.institutionId}` : ""}</span></div>{account.id !== user.id && <button onClick={() => removeUser(account.id).catch(showActionError)} className="rounded border border-red-200 px-3 py-1 text-red-700">Remove</button>}</div>)}</section>}
+          </div>}
+          {view === "Reports" && report && <section className="rounded-xl border border-slate-200 bg-white p-5"><div className="mb-5 flex justify-between"><h3 className="font-bold">Pilot summary report</h3><button onClick={downloadReport} className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Download JSON</button></div><div className="grid gap-3 sm:grid-cols-3">{Object.entries(report).filter(([key]) => ["institutions","studentCount","graduateCount","employmentRate","matchRate","openAlerts"].includes(key)).map(([key,value]) => <article key={key} className="rounded-lg bg-slate-50 p-4"><span className="text-xs text-slate-500">{key}</span><strong className="mt-2 block text-2xl">{String(value)}</strong></article>)}</div></section>}
+          {view === "Audit Log" && <TablePanel title="System audit log" headers={["Actor","Role","Action","Details"]} rows={audit.map((row) => [row.actor,row.role,row.action,row.details])} />}
+        </div>
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,268 @@
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+
+os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["PII_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+os.environ.pop("INITIAL_ADMIN_PASSWORD", None)
+os.environ.pop("RENDER", None)
+
+from app import main
+from app.db import Base, SessionLocal, engine
+from app.models import LaborSignal, NotificationDelivery, Program, Student, User
+from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
+from app.privacy import decrypt_contact
+from app.seed import seed_database
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        Base.metadata.drop_all(bind=engine)
+        Base.metadata.create_all(bind=engine)
+        self.db = SessionLocal()
+        seed_database(self.db)
+        self.user = {"id": "u-1", "role": "admin", "institution_id": None}
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_capacity_tracer_and_consent_gated_retention_workflows(self):
+        program = ProgramCreate(
+            id="new-program",
+            institution_id="chmsu",
+            name="Applied Computing",
+            category="IT",
+            graduates=10,
+            employed=8,
+            underemployed=1,
+            enrollment=30,
+            base_capacity=35,
+            demand=25,
+            skill_tags="Python, SQL",
+        )
+        self.assertEqual(main.create_program(program, self.user, self.db)["id"], "new-program")
+        tags = main.update_program_skills("new-program", SkillTagsUpdate(skill_tags="Python, SQL, Data analysis"), self.user, self.db)
+        self.assertEqual(tags["skillTags"], ["python", "sql", "data analysis"])
+
+        signal = LaborSignalCreate(
+            occupation="Application Developer",
+            category="IT",
+            vacancies=25,
+            monthly_growth=2,
+            province="Negros Occidental",
+            source="Authorized test registry",
+            skill_tags="Python, SQL",
+        )
+        main.add_labor_signal(signal, self.user, self.db)
+
+        graduate = GraduateCreate(
+            id="workflow-grad",
+            name="Graduate Example",
+            institution_id="chmsu",
+            program_id="new-program",
+            graduation_year=2025,
+            employed=True,
+            matched=False,
+            occupation="Application Developer",
+            skill_tags="Python",
+        )
+        main.create_graduate(graduate, self.user, self.db)
+        matches = main.tracer_matches(self.user, self.db)
+        graduate_match = next(row for row in matches if row["graduateId"] == "workflow-grad")
+        self.assertEqual(graduate_match["candidates"][0]["matchType"], "occupation")
+        self.assertTrue(graduate_match["candidates"][0]["reviewRequired"])
+        dashboard = main.dashboard(self.user, self.db)
+        self.assertEqual(dashboard["zScoreAnalytics"]["comparisonGroup"], "All configured NIR degree programs")
+        program_score = next(row for row in dashboard["recommendations"] if row["id"] == "new-program")
+        self.assertEqual(program_score["matchedSkills"], ["python", "sql"])
+
+        student = StudentCreate(
+            id="workflow-student",
+            name="Student Example",
+            institution_id="chmsu",
+            program_id="new-program",
+            year_level=2,
+            gpa=3.0,
+            attendance=60,
+            milestones=1,
+            contact_email="student@example.test",
+            contact_phone="+15005550006",
+            notification_consent=True,
+        )
+        with patch.dict(os.environ, {"SMTP_HOST": "", "SMTP_FROM": "", "SMS_API_URL": "", "SMS_API_KEY": ""}):
+            created = main.create_student(student, self.user, self.db)
+        self.assertTrue(created["alertCreated"])
+        self.assertEqual({row["status"] for row in created["notifications"]}, {"Pending"})
+        stored_student = self.db.query(Student).filter_by(id="workflow-student").one()
+        self.assertNotEqual(stored_student.contact_email_enc, "student@example.test")
+        self.assertEqual(decrypt_contact(stored_student.contact_email_enc), "student@example.test")
+        self.assertEqual(self.db.query(NotificationDelivery).filter_by(student_id="workflow-student").count(), 2)
+
+        generated = main.generate_capacity_plans(
+            CapacityPlanGenerate(academic_year="2026-2027", term="1st Semester"),
+            self.user,
+            self.db,
+        )
+        self.assertEqual(generated["created"], 8)
+        plan = next(row for row in generated["plans"] if row["programId"] == "new-program")
+        approved = main.approve_capacity_plan(plan["id"], CapacityPlanApproval(approved_capacity=plan["proposedCapacity"]), self.user, self.db)
+        self.assertEqual(approved["status"], "Approved")
+
+    def test_labor_signal_csv_replaces_uploaded_source_snapshot(self):
+        first_csv = (
+            "\ufeffoccupation,category,vacancies,province,source,reporting_period,monthly_growth,skill_tags,source_url\r\n"
+            "Data Analyst,IT,12,Negros Occidental,Authorized Test Registry,2026-Q1,2.5,SQL,https://example.test/report\r\n"
+            "Network Technician,IT,8,Negros Oriental,Authorized Test Registry,2026-Q1,,,\r\n"
+        )
+        first_result = main.import_labor_signals_csv(first_csv, self.user, self.db)
+        self.assertEqual(first_result, {"imported": 2, "updated": 0, "removed": 0, "total": 2})
+
+        updated_csv = (
+            "occupation,category,vacancies,province,source,reporting_period,monthly_growth,skill_tags,source_url\n"
+            "Data Analyst,IT,20,Negros Occidental,Authorized Test Registry,2026-Q2,,,\n"
+        )
+        updated_result = main.import_labor_signals_csv(updated_csv, self.user, self.db)
+        self.assertEqual(updated_result, {"imported": 0, "updated": 1, "removed": 1, "total": 1})
+        uploaded = self.db.query(LaborSignal).filter_by(source="Authorized Test Registry", source_type="uploaded").all()
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0].vacancies, 20)
+        self.assertEqual(uploaded[0].monthly_growth, 0)
+        self.assertEqual(uploaded[0].reporting_period, "2026-Q2")
+        self.assertEqual(uploaded[0].source_url, "")
+
+    def test_labor_signal_csv_rejects_bad_rows_and_personal_data_columns_atomically(self):
+        valid_csv = (
+            "occupation,category,vacancies,province,source,reporting_period\n"
+            "Data Analyst,IT,12,Negros Occidental,Authorized Test Registry,2026-Q1\n"
+        )
+        main.import_labor_signals_csv(valid_csv, self.user, self.db)
+        invalid_row_csv = (
+            "occupation,category,vacancies,province,source,reporting_period\n"
+            "Data Analyst,IT,99,Negros Occidental,Authorized Test Registry,2026-Q2\n"
+            "Network Technician,IT,not-a-number,Negros Oriental,Authorized Test Registry,2026-Q2\n"
+        )
+        with self.assertRaises(HTTPException) as row_error:
+            main.import_labor_signals_csv(invalid_row_csv, self.user, self.db)
+        self.assertIn("row 3", row_error.exception.detail)
+        uploaded = self.db.query(LaborSignal).filter_by(source="Authorized Test Registry", source_type="uploaded").all()
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0].vacancies, 12)
+        self.assertEqual(uploaded[0].reporting_period, "2026-Q1")
+
+        personal_data_csv = valid_csv.replace("reporting_period\n", "reporting_period,email\n")
+        with self.assertRaises(HTTPException) as header_error:
+            main.import_labor_signals_csv(personal_data_csv, self.user, self.db)
+        self.assertIn("Unsupported CSV columns: email", header_error.exception.detail)
+
+    def test_labor_feed_sync_updates_reporting_period_without_duplicate_signals(self):
+        response = MagicMock()
+        response.status = 200
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+
+        for period in ("2026-Q1", "2026-Q2"):
+            response.read.return_value = (
+                '[{"occupation":"Data Analyst","category":"IT","vacancies":12,'
+                f'"province":"Negros Occidental","reporting_period":"{period}"}}]'
+            ).encode()
+            with patch.dict(os.environ, {"PESO_FEED_URL": "https://feed.example.test", "PESO_FEED_API_KEY": ""}):
+                with patch("app.main.urllib.request.urlopen", return_value=response):
+                    result = main.sync_labor_feed("peso", self.user, self.db)
+            if period == "2026-Q1":
+                self.assertEqual(result, {"provider": "PESO", "imported": 1, "updated": 0})
+            else:
+                self.assertEqual(result, {"provider": "PESO", "imported": 0, "updated": 1})
+
+        feed_signals = self.db.query(LaborSignal).filter_by(source="PESO", source_type="feed").all()
+        self.assertEqual(len(feed_signals), 1)
+        self.assertEqual(feed_signals[0].reporting_period, "2026-Q2")
+
+    def test_pilot_user_roles_are_scoped_to_their_workflows(self):
+        institution_user = {"id": "chmsu-user", "role": "institution", "institution_id": "chmsu"}
+        institution_students = main.students(institution_user, self.db)
+        self.assertTrue(all(row["institutionId"] == "chmsu" for row in institution_students))
+
+        other_program = self.db.query(Program).filter(Program.institution_id != "chmsu").first()
+        self.assertIsNotNone(other_program)
+        cross_institution_student = StudentCreate(
+            id="cross-institution-student",
+            name="Unauthorized Example",
+            institution_id=other_program.institution_id,
+            program_id=other_program.id,
+            year_level=1,
+            gpa=3.0,
+            attendance=80,
+            milestones=3,
+        )
+        with self.assertRaises(HTTPException) as scope_error:
+            main.create_student(cross_institution_student, institution_user, self.db)
+        self.assertEqual(scope_error.exception.status_code, 403)
+
+        analyst = {"id": "analyst-user", "role": "analyst", "institution_id": None}
+        with self.assertRaises(HTTPException) as student_access_error:
+            main.students(analyst, self.db)
+        self.assertEqual(student_access_error.exception.status_code, 403)
+        analyst_dashboard = main.dashboard(analyst, self.db)
+        self.assertEqual(analyst_dashboard["alerts"], [])
+        self.assertGreater(analyst_dashboard["metrics"]["openAlerts"], 0)
+        with self.assertRaises(HTTPException) as account_access_error:
+            main.create_user(
+                UserCreate(email="other-admin@example.test", password="long-test-password", name="Test User", role="analyst"),
+                analyst,
+                self.db,
+            )
+        self.assertEqual(account_access_error.exception.status_code, 403)
+
+        csv_result = main.import_csv(
+            "labor-signals",
+            {"csv": "occupation,category,vacancies,province,source,reporting_period\nAnalyst,IT,3,Negros Occidental,Pilot Source,2026-Q1\n"},
+            analyst,
+            self.db,
+        )
+        self.assertEqual(csv_result["imported"], 1)
+        with self.assertRaises(HTTPException) as import_access_error:
+            main.import_csv(
+                "labor-signals",
+                {"csv": "occupation,category,vacancies,province,source,reporting_period\nAnalyst,IT,3,Negros Occidental,Pilot Source,2026-Q1\n"},
+                institution_user,
+                self.db,
+            )
+        self.assertEqual(import_access_error.exception.status_code, 403)
+
+    def test_admin_must_assign_institution_registrar_to_existing_institution(self):
+        body = UserCreate(
+            email="pilot.registrar@example.test",
+            password="long-test-password",
+            name="Pilot Registrar",
+            role="institution",
+            institution_id="chmsu",
+        )
+        result = main.create_user(body, self.user, self.db)
+        account = self.db.query(User).filter_by(email="pilot.registrar@example.test").one()
+        self.assertEqual(result["role"], "institution")
+        self.assertEqual(account.institution_id, "chmsu")
+
+        unassigned = UserCreate(
+            email="unassigned@example.test",
+            password="long-test-password",
+            name="Unassigned User",
+            role="institution",
+        )
+        with self.assertRaises(HTTPException) as assignment_error:
+            main.create_user(unassigned, self.user, self.db)
+        self.assertEqual(assignment_error.exception.status_code, 422)
+
+    def test_login_accepts_case_insensitive_email(self):
+        response = main.login(
+            LoginRequest(email="CHMSU.REGISTRAR@EXAMPLE.TEST", password="chmsu123"),
+            self.db,
+        )
+        self.assertEqual(response["user"]["email"], "chmsu.registrar@example.test")
+        self.assertEqual(response["user"]["role"], "institution")
+
+
+if __name__ == "__main__":
+    unittest.main()

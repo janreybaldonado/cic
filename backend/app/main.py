@@ -1,0 +1,1172 @@
+import csv
+import io
+import json
+import os
+import smtplib
+import ssl
+import uuid
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from urllib.parse import urlparse
+
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError, jwt
+from pydantic import ValidationError
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from .analytics import calculate_skill_zscores, normalize_skill_tags, recommend_capacity
+from .auth import SECRET_KEY, ALGORITHM, create_token, hash_password, verify_password
+from .db import Base, SessionLocal, engine, get_db
+from .models import Alert, Audit, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, Student, SystemSetting, User
+from .privacy import decrypt_contact, encrypt_contact
+from .schemas import AlertCreate, CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, InstitutionCreate, LaborSignalCreate, LoginRequest, PasswordChange, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
+from .seed import seed_database
+
+if engine.dialect.name == "sqlite":
+    Base.metadata.create_all(bind=engine)
+with SessionLocal() as db:
+    seed_database(db)
+
+app = FastAPI(title="NIR Graduate Supply and Demand API", version="1.0.0")
+allowed_origins = []
+for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(","):
+    origin = origin.strip()
+    if origin and not origin.startswith("http"):
+        origin = f"https://{origin}"
+    if origin:
+        allowed_origins.append(origin)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+security = HTTPBearer()
+
+
+def current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        return {
+            "id": payload["sub"],
+            "role": payload["role"],
+            "institution_id": payload.get("institution_id"),
+        }
+    except JWTError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token") from exc
+
+
+def require_roles(user: dict, roles: set[str]):
+    if user["role"] not in roles:
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+
+
+def scoped_institution_ids(db: Session, user: dict) -> list[str]:
+    if user["role"] == "institution":
+        return [user["institution_id"]]
+    return [row.id for row in db.query(Institution).all()]
+
+
+def ensure_user_can_edit_institution(user: dict, institution_id: str):
+    if user["role"] == "institution" and user.get("institution_id") != institution_id:
+        raise HTTPException(status_code=403, detail="You may only manage records for your institution")
+
+
+def validate_program_institution(db: Session, program_id: str, institution_id: str):
+    program = db.query(Program).filter(Program.id == program_id, Program.institution_id == institution_id).first()
+    if not program:
+        raise HTTPException(status_code=422, detail="Program does not belong to the selected institution")
+
+
+def audit(db: Session, user: dict, action: str, details: str):
+    user_name = db.query(User).filter(User.id == user["id"]).first()
+    db.add(Audit(actor=user_name.name if user_name else "System", role=user["role"], action=action, details=details))
+    db.commit()
+
+
+def assess_student_risk(db: Session, student: Student) -> bool:
+    issues = []
+    if student.attendance < 75:
+        issues.append("Attendance below 75%")
+    if student.gpa > 2.5:
+        issues.append("GPA requires academic intervention")
+    if student.milestones < 3:
+        issues.append("Milestone progress is low")
+
+    if not issues:
+        student.status = "Healthy"
+        return False
+
+    severity = "High" if len(issues) >= 2 else "Medium"
+    student.status = "At Risk" if len(issues) >= 2 else "Watch"
+    alert = db.query(Alert).filter(Alert.student_id == student.id, Alert.resolved.is_(False)).first()
+    message = " and ".join(issues) + "."
+    if alert:
+        alert.severity = severity
+        alert.message = message
+        return False
+
+    db.add(Alert(
+        id=f"alert-{uuid.uuid4().hex}",
+        student_id=student.id,
+        severity=severity,
+        message=message,
+        resolved=False,
+    ))
+    return True
+
+
+def student_values(body: StudentCreate) -> dict:
+    values = body.model_dump()
+    email = values.pop("contact_email")
+    phone = values.pop("contact_phone")
+    values["contact_email_enc"] = encrypt_contact(email)
+    values["contact_phone_enc"] = encrypt_contact(phone)
+    return values
+
+
+def deliver_notification(db: Session, alert: Alert, student: Student) -> list[dict]:
+    if not student.notification_consent:
+        return []
+
+    message = f"Your institution has flagged a student-support concern: {alert.message} Contact your registrar or adviser for assistance."
+    deliveries = []
+    channels = (
+        ("email", student.contact_email_enc, os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM")),
+        ("sms", student.contact_phone_enc, os.getenv("SMS_API_URL") and os.getenv("SMS_API_KEY")),
+    )
+    for channel, encrypted_contact, configured in channels:
+        if not encrypted_contact:
+            continue
+        delivery = db.query(NotificationDelivery).filter(
+            NotificationDelivery.alert_id == alert.id,
+            NotificationDelivery.channel == channel,
+        ).first()
+        if delivery and delivery.status == "Sent":
+            deliveries.append({"channel": channel, "status": delivery.status})
+            continue
+        if not delivery:
+            delivery = NotificationDelivery(
+                id=f"delivery-{uuid.uuid4().hex}",
+                alert_id=alert.id,
+                student_id=student.id,
+                channel=channel,
+                status="Pending",
+                result="",
+                attempt_count=0,
+            )
+            db.add(delivery)
+            db.commit()
+        if not configured:
+            delivery.status = "Pending"
+            delivery.result = f"{channel.upper()} provider is not configured"
+            db.commit()
+            deliveries.append({"channel": channel, "status": delivery.status, "detail": delivery.result})
+            continue
+        try:
+            recipient = decrypt_contact(encrypted_contact)
+            if channel == "email":
+                host = os.getenv("SMTP_HOST", "")
+                port = int(os.getenv("SMTP_PORT", "587"))
+                sender = os.getenv("SMTP_FROM", "")
+                mail = EmailMessage()
+                mail["Subject"] = "Student support alert"
+                mail["From"] = sender
+                mail["To"] = recipient
+                mail.set_content(message)
+                if port == 465:
+                    with smtplib.SMTP_SSL(host, port, timeout=15, context=ssl.create_default_context()) as client:
+                        if os.getenv("SMTP_USERNAME"):
+                            client.login(os.getenv("SMTP_USERNAME", ""), os.getenv("SMTP_PASSWORD", ""))
+                        client.send_message(mail)
+                else:
+                    with smtplib.SMTP(host, port, timeout=15) as client:
+                        client.starttls(context=ssl.create_default_context())
+                        if os.getenv("SMTP_USERNAME"):
+                            client.login(os.getenv("SMTP_USERNAME", ""), os.getenv("SMTP_PASSWORD", ""))
+                        client.send_message(mail)
+            else:
+                sms_url = os.getenv("SMS_API_URL", "")
+                if urlparse(sms_url).scheme != "https":
+                    raise ValueError("SMS_API_URL must use HTTPS")
+                request = urllib.request.Request(
+                    sms_url,
+                    data=json.dumps({"to": recipient, "message": message}).encode("utf-8"),
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {os.getenv('SMS_API_KEY', '')}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    if not 200 <= response.status < 300:
+                        raise urllib.error.HTTPError(sms_url, response.status, "SMS provider rejected request", response.headers, None)
+            delivery.status = "Sent"
+            delivery.result = "Provider accepted delivery"
+        except (OSError, ValueError, smtplib.SMTPException, urllib.error.URLError) as exc:
+            delivery.status = "Failed"
+            delivery.result = type(exc).__name__
+        delivery.attempt_count += 1
+        db.commit()
+        deliveries.append({"channel": channel, "status": delivery.status, "detail": delivery.result})
+    return deliveries
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == body.email).first()
+    if not user or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    audit(db, {"id": user.id, "role": user.role}, "Signed in", "Web application session created")
+    token = create_token(user.id, user.role, user.institution_id)
+    return {
+        "token": token,
+        "user": {"id": user.id, "email": user.email, "name": user.name, "role": user.role, "institutionId": user.institution_id},
+    }
+
+
+@app.get("/api/users")
+def list_users(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    return [{"id": row.id, "email": row.email, "name": row.name, "role": row.role, "institutionId": row.institution_id} for row in db.query(User).all()]
+
+
+@app.post("/api/users", status_code=201)
+def create_user(body: UserCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    if body.role not in {"admin", "institution", "analyst"}:
+        raise HTTPException(status_code=422, detail="Role must be admin, institution, or analyst")
+    if db.query(User).filter(User.email == body.email).first():
+        raise HTTPException(status_code=409, detail="Email already has an account")
+    if body.role == "institution" and not db.query(Institution).filter(Institution.id == body.institution_id).first():
+        raise HTTPException(status_code=422, detail="Institution users must be assigned to an existing institution")
+    if body.role != "institution" and body.institution_id:
+        raise HTTPException(status_code=422, detail="Only institution users may have an institution assignment")
+    row = User(id=f"user-{os.urandom(8).hex()}", username=body.email, email=body.email, password_hash=hash_password(body.password), name=body.name, role=body.role, institution_id=body.institution_id)
+    db.add(row)
+    db.commit()
+    audit(db, user, "Created user account", f"{row.email} ({row.role})")
+    return {"id": row.id, "email": row.email, "role": row.role}
+
+
+@app.put("/api/auth/password")
+def change_password(body: PasswordChange, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    row = db.query(User).filter(User.id == user["id"]).first()
+    if not row or not verify_password(body.current_password, row.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    row.password_hash = hash_password(body.new_password)
+    db.commit()
+    audit(db, user, "Changed account password", row.email)
+    return {"success": True}
+
+
+@app.delete("/api/users/{user_id}", status_code=204)
+def delete_user(user_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(User).filter(User.id == user_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    if row.id == user["id"]:
+        raise HTTPException(status_code=409, detail="You cannot delete your own account")
+    if row.role == "admin" and db.query(User).filter(User.role == "admin").count() <= 1:
+        raise HTTPException(status_code=409, detail="At least one regional administrator account must remain")
+    email = row.email
+    db.delete(row)
+    db.commit()
+    audit(db, user, "Deleted user account", email)
+    return
+
+
+@app.get("/api/dashboard")
+def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    institution_ids = scoped_institution_ids(db, user)
+    institutions = db.query(Institution).filter(Institution.id.in_(institution_ids)).all()
+    programs = db.query(Program).filter(Program.institution_id.in_(institution_ids)).all()
+    students = db.query(Student).filter(Student.institution_id.in_(institution_ids)).all()
+    graduates = db.query(Graduate).filter(Graduate.institution_id.in_(institution_ids)).all()
+    alerts = db.query(Alert).join(Student, Alert.student_id == Student.id).filter(Student.institution_id.in_(institution_ids)).all()
+    employed = sum(1 for graduate in graduates if graduate.employed)
+    matched = sum(1 for graduate in graduates if graduate.matched)
+
+    # Use every configured NIR program even for institution-scoped logins.
+    regional_programs = db.query(Program).all()
+    regional_signals = db.query(LaborSignal).all()
+    demand_values = [program.demand for program in regional_programs]
+    demand_mean = sum(demand_values) / len(demand_values) if demand_values else 0
+    demand_sd = (sum((value - demand_mean) ** 2 for value in demand_values) / len(demand_values)) ** 0.5 if demand_values else 0
+    skill_analytics = calculate_skill_zscores(regional_programs, regional_signals)
+    recommendations = []
+    for program in programs:
+        zscore = (program.demand - demand_mean) / demand_sd if demand_sd else 0
+        placement = program.employed / program.graduates if program.graduates else 0
+        ratio = program.graduates / program.demand if program.demand else 1
+        recommended = recommend_capacity(program.base_capacity, zscore, placement)
+        status_text = "Reduce intake" if ratio > 1.25 else "Increase intake" if ratio < 0.85 else "Maintain"
+        recommendations.append({
+            "id": program.id, "institutionId": program.institution_id, "name": program.name,
+            "category": program.category, "graduates": program.graduates, "employed": program.employed,
+            "underemployed": program.underemployed, "enrollment": program.enrollment,
+            "baseCapacity": program.base_capacity, "demand": program.demand,
+            "regionalDemandMean": round(demand_mean, 2),
+            "regionalDemandStdDev": round(demand_sd, 2),
+            "placementRate": round(placement * 100, 1), "supplyDemandRatio": round(ratio, 2),
+            "demandZ": round(zscore, 2), "recommendedCapacity": recommended, "status": status_text,
+            "skillTags": normalize_skill_tags(program.skill_tags),
+            "skillDemandZ": skill_analytics["programScores"][program.id]["skillDemandZ"],
+            "matchedSkills": skill_analytics["programScores"][program.id]["matchedSkills"],
+        })
+
+    return {
+        "region": "Negros Island Region",
+        "zScoreAnalytics": {
+            "formula": "z = (x - μ) / σ",
+            "metric": "Program labor demand / vacancies",
+            "comparisonGroup": "All configured NIR degree programs",
+            "populationSize": len(demand_values),
+            "mean": round(demand_mean, 2),
+            "standardDeviation": round(demand_sd, 2),
+            "method": "Population standard deviation",
+        },
+        "skillZScoreAnalytics": {key: value for key, value in skill_analytics.items() if key != "programScores"},
+        "institutions": [{"id": item.id, "name": item.name, "province": item.province, "shortName": item.short_name, "campuses": item.campuses.split("|") if item.campuses else []} for item in institutions],
+        "graduates": [{"id": item.id, "name": item.name, "institutionId": item.institution_id, "programId": item.program_id, "graduationYear": item.graduation_year, "employed": item.employed, "matched": item.matched, "occupation": item.occupation, "skillTags": normalize_skill_tags(item.skill_tags)} for item in graduates],
+        "metrics": {
+            "institutions": len(institutions), "programs": len(programs),
+            "graduatePlacementRate": round(employed / len(graduates) * 100) if graduates else 0,
+            "graduateMatchRate": round(matched / employed * 100) if employed else 0,
+            "atRiskStudents": sum(student.status != "Healthy" for student in students),
+            "openAlerts": sum(not alert.resolved for alert in alerts),
+        },
+        "recommendations": recommendations,
+        "laborSignals": [{"id": item.id, "occupation": item.occupation, "category": item.category, "vacancies": item.vacancies, "monthlyGrowth": item.monthly_growth, "province": item.province, "source": item.source, "reportingPeriod": item.reporting_period, "sourceUrl": item.source_url, "sourceType": item.source_type, "skillTags": normalize_skill_tags(item.skill_tags)} for item in regional_signals],
+        "alerts": [] if user["role"] == "analyst" else [{"id": item.id, "studentId": item.student_id, "severity": item.severity, "message": item.message, "resolved": item.resolved} for item in alerts],
+    }
+
+
+@app.get("/api/students")
+def students(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    ids = scoped_institution_ids(db, user)
+    rows = db.query(Student).filter(Student.institution_id.in_(ids)).all()
+    return [{
+        "id": row.id, "name": row.name, "institutionId": row.institution_id, "programId": row.program_id,
+        "yearLevel": row.year_level, "gpa": row.gpa, "attendance": row.attendance,
+        "milestones": row.milestones, "status": row.status,
+        "hasContactEmail": bool(row.contact_email_enc), "hasContactPhone": bool(row.contact_phone_enc),
+        "notificationConsent": row.notification_consent,
+    } for row in rows]
+
+
+@app.post("/api/students", status_code=201)
+def create_student(body: StudentCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    ensure_user_can_edit_institution(user, body.institution_id)
+    if db.query(Student).filter(Student.id == body.id).first():
+        raise HTTPException(status_code=409, detail="Student ID already exists")
+    validate_program_institution(db, body.program_id, body.institution_id)
+    row = Student(**student_values(body))
+    db.add(row)
+    db.flush()
+    created_alert = assess_student_risk(db, row)
+    db.commit()
+    audit(db, user, "Created student record", row.id)
+    deliveries = []
+    if created_alert:
+        audit(db, user, "Created proactive retention alert", row.id)
+        alert = db.query(Alert).filter(Alert.student_id == row.id, Alert.resolved.is_(False)).first()
+        if alert:
+            deliveries = deliver_notification(db, alert, row)
+    return {"id": row.id, "name": row.name, "status": row.status, "alertCreated": created_alert, "notifications": deliveries}
+
+
+@app.put("/api/students/{student_id}")
+def update_student(student_id: str, body: StudentCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Student).filter(Student.id == student_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Student not found")
+    ensure_user_can_edit_institution(user, row.institution_id)
+    ensure_user_can_edit_institution(user, body.institution_id)
+    validate_program_institution(db, body.program_id, body.institution_id)
+    for key, value in student_values(body).items():
+        setattr(row, key, value)
+    created_alert = assess_student_risk(db, row)
+    db.commit()
+    audit(db, user, "Updated student record", student_id)
+    deliveries = []
+    if created_alert:
+        audit(db, user, "Created proactive retention alert", student_id)
+        alert = db.query(Alert).filter(Alert.student_id == row.id, Alert.resolved.is_(False)).first()
+        if alert:
+            deliveries = deliver_notification(db, alert, row)
+    return {"id": row.id, "name": row.name, "status": row.status, "alertCreated": created_alert, "notifications": deliveries}
+
+
+@app.delete("/api/students/{student_id}", status_code=204)
+def delete_student(student_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Student).filter(Student.id == student_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Student not found")
+    ensure_user_can_edit_institution(user, row.institution_id)
+    if db.query(Alert).filter(Alert.student_id == student_id).first():
+        raise HTTPException(status_code=409, detail="Resolve or remove linked alerts before deleting this student")
+    db.delete(row)
+    db.commit()
+    audit(db, user, "Deleted student record", student_id)
+    return
+
+
+@app.get("/api/graduates")
+def graduates(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    ids = scoped_institution_ids(db, user)
+    rows = db.query(Graduate).filter(Graduate.institution_id.in_(ids)).all()
+    return [{"id": row.id, "name": row.name, "institutionId": row.institution_id, "programId": row.program_id, "graduationYear": row.graduation_year, "employed": row.employed, "matched": row.matched, "occupation": row.occupation, "skillTags": normalize_skill_tags(row.skill_tags)} for row in rows]
+
+
+@app.post("/api/graduates", status_code=201)
+def create_graduate(body: GraduateCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    ensure_user_can_edit_institution(user, body.institution_id)
+    if db.query(Graduate).filter(Graduate.id == body.id).first():
+        raise HTTPException(status_code=409, detail="Graduate ID already exists")
+    validate_program_institution(db, body.program_id, body.institution_id)
+    row = Graduate(**body.model_dump())
+    db.add(row)
+    db.commit()
+    audit(db, user, "Created graduate tracer record", row.id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.put("/api/graduates/{graduate_id}")
+def update_graduate(graduate_id: str, body: GraduateCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Graduate).filter(Graduate.id == graduate_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Graduate not found")
+    ensure_user_can_edit_institution(user, row.institution_id)
+    ensure_user_can_edit_institution(user, body.institution_id)
+    validate_program_institution(db, body.program_id, body.institution_id)
+    for key, value in body.model_dump().items():
+        setattr(row, key, value)
+    db.commit()
+    audit(db, user, "Updated graduate tracer record", graduate_id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.delete("/api/graduates/{graduate_id}", status_code=204)
+def delete_graduate(graduate_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Graduate).filter(Graduate.id == graduate_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Graduate not found")
+    ensure_user_can_edit_institution(user, row.institution_id)
+    db.delete(row)
+    db.commit()
+    audit(db, user, "Deleted graduate tracer record", graduate_id)
+    return
+
+
+@app.get("/api/tracer/matches")
+def tracer_matches(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    institution_ids = scoped_institution_ids(db, user)
+    graduates = db.query(Graduate).filter(Graduate.institution_id.in_(institution_ids)).all()
+    signals = db.query(LaborSignal).all()
+    programs = {row.id: row for row in db.query(Program).all()}
+    matches = []
+    for graduate in graduates:
+        graduate_skills = set(normalize_skill_tags(graduate.skill_tags))
+        program = programs.get(graduate.program_id)
+        if program:
+            graduate_skills.update(normalize_skill_tags(program.skill_tags))
+        occupation = graduate.occupation.strip().casefold()
+        candidates = []
+        for signal in signals:
+            signal_skills = set(normalize_skill_tags(signal.skill_tags))
+            exact_occupation = occupation == signal.occupation.strip().casefold()
+            overlap = graduate_skills & signal_skills
+            if exact_occupation or overlap:
+                candidates.append({
+                    "occupation": signal.occupation,
+                    "province": signal.province,
+                    "vacancies": signal.vacancies,
+                    "source": signal.source,
+                    "matchType": "occupation" if exact_occupation else "skills",
+                    "matchedSkills": sorted(overlap),
+                    "reviewRequired": True,
+                })
+        candidates.sort(key=lambda row: (row["matchType"] != "occupation", -row["vacancies"], row["occupation"].casefold()))
+        matches.append({
+            "graduateId": graduate.id,
+            "graduateName": graduate.name,
+            "programId": graduate.program_id,
+            "graduateOccupation": graduate.occupation,
+            "reportedEmployed": graduate.employed,
+            "reportedDegreeMatched": graduate.matched,
+            "candidates": candidates,
+        })
+    return matches
+
+
+@app.get("/api/programs")
+def list_programs(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    ids = scoped_institution_ids(db, user)
+    rows = db.query(Program).filter(Program.institution_id.in_(ids)).all()
+    return [{"id": row.id, "institutionId": row.institution_id, "name": row.name, "category": row.category, "graduates": row.graduates, "employed": row.employed, "underemployed": row.underemployed, "enrollment": row.enrollment, "baseCapacity": row.base_capacity, "demand": row.demand, "skillTags": normalize_skill_tags(row.skill_tags)} for row in rows]
+
+
+@app.post("/api/programs", status_code=201)
+def create_program(body: ProgramCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    if not db.query(Institution).filter(Institution.id == body.institution_id).first():
+        raise HTTPException(status_code=422, detail="Institution does not exist")
+    if db.query(Program).filter(Program.id == body.id).first():
+        raise HTTPException(status_code=409, detail="Program ID already exists")
+    if body.employed > body.graduates or body.underemployed > body.graduates:
+        raise HTTPException(status_code=422, detail="Employment outcome counts cannot exceed total graduates")
+    row = Program(**body.model_dump())
+    db.add(row)
+    db.commit()
+    audit(db, user, "Created academic program", row.id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.put("/api/programs/{program_id}")
+def update_program(program_id: str, body: ProgramCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(Program).filter(Program.id == program_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Program not found")
+    if body.id != program_id:
+        raise HTTPException(status_code=422, detail="Program ID cannot be changed")
+    if body.employed > body.graduates or body.underemployed > body.graduates:
+        raise HTTPException(status_code=422, detail="Employment outcome counts cannot exceed total graduates")
+    if not db.query(Institution).filter(Institution.id == body.institution_id).first():
+        raise HTTPException(status_code=422, detail="Institution does not exist")
+    if body.institution_id != row.institution_id and (
+        db.query(Student).filter(Student.program_id == program_id).first()
+        or db.query(Graduate).filter(Graduate.program_id == program_id).first()
+    ):
+        raise HTTPException(status_code=409, detail="Cannot move a program with linked student or graduate records")
+    for key, value in body.model_dump().items():
+        setattr(row, key, value)
+    db.commit()
+    audit(db, user, "Updated academic program", program_id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.delete("/api/programs/{program_id}", status_code=204)
+def delete_program(program_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(Program).filter(Program.id == program_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Program not found")
+    if db.query(Student).filter(Student.program_id == program_id).first() or db.query(Graduate).filter(Graduate.program_id == program_id).first():
+        raise HTTPException(status_code=409, detail="Cannot delete a program with student or graduate records")
+    db.delete(row)
+    db.commit()
+    audit(db, user, "Deleted academic program", program_id)
+    return
+
+
+def capacity_recommendations(db: Session) -> dict[str, tuple[int, str]]:
+    programs = db.query(Program).all()
+    demand_values = [program.demand for program in programs]
+    demand_mean = sum(demand_values) / len(demand_values) if demand_values else 0
+    demand_sd = (sum((value - demand_mean) ** 2 for value in demand_values) / len(demand_values)) ** 0.5 if demand_values else 0
+    plans = {}
+    for program in programs:
+        zscore = (program.demand - demand_mean) / demand_sd if demand_sd else 0
+        placement = program.employed / program.graduates if program.graduates else 0
+        recommended = recommend_capacity(program.base_capacity, zscore, placement)
+        ratio = program.graduates / program.demand if program.demand else 1
+        action = "Reduce intake" if ratio > 1.25 else "Increase intake" if ratio < 0.85 else "Maintain"
+        rationale = (
+            f"Regional demand Z-score {zscore:.2f}; graduate employment rate "
+            f"{placement * 100:.1f}%; supply-to-demand ratio {ratio:.2f}. "
+            "Provisional rule: base capacity × (1 + clamp(0.08 × demand Z, -0.15, 0.25)) "
+            "× (0.85 + 0.15 × clamp(placement rate, 0.5, 1.0)); rounded to an integer. "
+            "Validate this policy with CHED/NIR stakeholders before adoption."
+        )
+        plans[program.id] = (recommended, rationale)
+    return plans
+
+
+@app.get("/api/capacity/plans")
+def list_capacity_plans(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    institution_ids = scoped_institution_ids(db, user)
+    rows = (
+        db.query(CapacityPlan, Program)
+        .join(Program, CapacityPlan.program_id == Program.id)
+        .filter(Program.institution_id.in_(institution_ids))
+        .order_by(CapacityPlan.academic_year.desc(), CapacityPlan.term, Program.name)
+        .all()
+    )
+    return [{
+        "id": plan.id,
+        "programId": program.id,
+        "programName": program.name,
+        "institutionId": program.institution_id,
+        "academicYear": plan.academic_year,
+        "term": plan.term,
+        "proposedCapacity": plan.proposed_capacity,
+        "approvedCapacity": plan.approved_capacity,
+        "status": plan.status,
+        "rationale": plan.rationale,
+    } for plan, program in rows]
+
+
+@app.post("/api/capacity/plans/generate")
+def generate_capacity_plans(body: CapacityPlanGenerate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    generated = capacity_recommendations(db)
+    created = 0
+    updated = 0
+    for program_id, (recommended, rationale) in generated.items():
+        existing = db.query(CapacityPlan).filter(
+            CapacityPlan.program_id == program_id,
+            CapacityPlan.academic_year == body.academic_year,
+            CapacityPlan.term == body.term,
+        ).first()
+        if existing and existing.status == "Approved":
+            continue
+        if existing:
+            existing.proposed_capacity = recommended
+            existing.rationale = rationale
+            updated += 1
+        else:
+            db.add(CapacityPlan(
+                id=f"cap-{uuid.uuid4().hex}",
+                program_id=program_id,
+                academic_year=body.academic_year,
+                term=body.term,
+                proposed_capacity=recommended,
+                status="Proposed",
+                rationale=rationale,
+                created_by=user["id"],
+            ))
+            created += 1
+    db.commit()
+    audit(db, user, "Generated academic-term capacity plan", f"{body.academic_year} {body.term}: {created} created, {updated} refreshed")
+    return {"created": created, "updated": updated, "plans": list_capacity_plans(user, db)}
+
+
+@app.patch("/api/capacity/plans/{plan_id}")
+def approve_capacity_plan(plan_id: str, body: CapacityPlanApproval, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(CapacityPlan).filter(CapacityPlan.id == plan_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Capacity plan not found")
+    row.approved_capacity = body.approved_capacity
+    row.status = "Approved"
+    db.commit()
+    audit(db, user, "Approved academic-term capacity", f"{row.program_id}: {row.academic_year} {row.term} = {row.approved_capacity}")
+    return {"id": row.id, "approvedCapacity": row.approved_capacity, "status": row.status}
+
+
+@app.post("/api/institutions", status_code=201)
+def create_institution(body: InstitutionCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    if db.query(Institution).filter(Institution.id == body.id).first():
+        raise HTTPException(status_code=409, detail="Institution ID already exists")
+    row = Institution(id=body.id, name=body.name, province=body.province, short_name=body.short_name, campuses="|".join(body.campuses))
+    db.add(row)
+    db.commit()
+    audit(db, user, "Created institution", row.id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.put("/api/institutions/{institution_id}")
+def update_institution(institution_id: str, body: InstitutionCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(Institution).filter(Institution.id == institution_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Institution not found")
+    if body.id != institution_id:
+        raise HTTPException(status_code=422, detail="Institution ID cannot be changed")
+    row.id = body.id
+    row.name = body.name
+    row.province = body.province
+    row.short_name = body.short_name
+    row.campuses = "|".join(body.campuses)
+    db.commit()
+    audit(db, user, "Updated institution", institution_id)
+    return {"id": row.id, "name": row.name}
+
+
+@app.delete("/api/institutions/{institution_id}", status_code=204)
+def delete_institution(institution_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(Institution).filter(Institution.id == institution_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Institution not found")
+    if db.query(Program).filter(Program.institution_id == institution_id).first():
+        raise HTTPException(status_code=409, detail="Cannot delete an institution with program records")
+    db.delete(row)
+    db.commit()
+    audit(db, user, "Deleted institution", institution_id)
+    return
+
+
+@app.post("/api/labor-signals")
+def add_labor_signal(body: LaborSignalCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst"})
+    row = LaborSignal(**body.model_dump(), source_type="manual")
+    db.add(row)
+    db.commit()
+    audit(db, user, "Added labor signal", body.occupation)
+    db.refresh(row)
+    return {"id": row.id, "occupation": row.occupation, "category": row.category, "vacancies": row.vacancies, "monthlyGrowth": row.monthly_growth, "province": row.province, "source": row.source, "reportingPeriod": row.reporting_period, "sourceUrl": row.source_url, "sourceType": row.source_type, "skillTags": normalize_skill_tags(row.skill_tags)}
+
+
+@app.post("/api/alerts/run")
+def run_retention_scan(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    created = 0
+    student_query = db.query(Student)
+    if user["role"] == "institution":
+        student_query = student_query.filter(Student.institution_id == user["institution_id"])
+    at_risk_students = []
+    for student in student_query.all():
+        if assess_student_risk(db, student):
+            created += 1
+            at_risk_students.append(student)
+    db.commit()
+    deliveries = []
+    for student in at_risk_students:
+        alert = db.query(Alert).filter(Alert.student_id == student.id, Alert.resolved.is_(False)).first()
+        if alert:
+            deliveries.extend(deliver_notification(db, alert, student))
+    audit(db, user, "Ran retention scan", f"{created} new alerts")
+    return {"created": created, "notifications": deliveries, "message": f"Retention scan complete. {created} new alert(s) created."}
+
+
+@app.post("/api/alerts")
+def add_alert(body: AlertCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    student = db.query(Student).filter(Student.id == body.student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    ensure_user_can_edit_institution(user, student.institution_id)
+    alert_id = f"a-{db.query(func.count(Alert.id)).scalar() + 1}"
+    row = Alert(id=alert_id, student_id=body.student_id, severity=body.severity, message=body.message, resolved=False)
+    db.add(row)
+    db.commit()
+    audit(db, user, "Created retention alert", body.student_id)
+    notifications = deliver_notification(db, row, student)
+    return {"id": row.id, "studentId": row.student_id, "severity": row.severity, "message": row.message, "resolved": row.resolved, "notifications": notifications}
+
+
+@app.patch("/api/programs/{program_id}/skills")
+def update_program_skills(program_id: str, body: SkillTagsUpdate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    row = db.query(Program).filter(Program.id == program_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Program not found")
+    row.skill_tags = body.skill_tags
+    db.commit()
+    audit(db, user, "Updated program skill tags", program_id)
+    return {"id": row.id, "skillTags": normalize_skill_tags(row.skill_tags)}
+
+
+@app.get("/api/notifications")
+def list_notifications(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    institution_ids = scoped_institution_ids(db, user)
+    rows = (
+        db.query(NotificationDelivery)
+        .join(Student, NotificationDelivery.student_id == Student.id)
+        .filter(Student.institution_id.in_(institution_ids))
+        .order_by(NotificationDelivery.created_at.desc())
+        .all()
+    )
+    return [{
+        "id": row.id,
+        "studentId": row.student_id,
+        "channel": row.channel,
+        "status": row.status,
+        "result": row.result,
+        "attemptCount": row.attempt_count,
+        "createdAt": (row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at).isoformat(),
+    } for row in rows]
+
+
+@app.post("/api/notifications/retry")
+def retry_notifications(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    rows = db.query(NotificationDelivery).filter(NotificationDelivery.status.in_(("Pending", "Failed"))).all()
+    outcomes = []
+    for delivery in rows:
+        alert = db.query(Alert).filter(Alert.id == delivery.alert_id).first()
+        student = db.query(Student).filter(Student.id == delivery.student_id).first()
+        if not alert or not student or not student.notification_consent:
+            delivery.status = "Suppressed"
+            delivery.result = "Alert, student, or active consent is unavailable"
+            db.commit()
+            outcomes.append({"id": delivery.id, "status": delivery.status})
+            continue
+        outcomes.extend(deliver_notification(db, alert, student))
+    audit(db, user, "Retried notification deliveries", f"{len(outcomes)} channel outcome(s)")
+    return {"results": outcomes}
+
+
+@app.patch("/api/alerts/{alert_id}")
+def resolve_alert(alert_id: str, payload: dict, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Alert).filter(Alert.id == alert_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    student = db.query(Student).filter(Student.id == row.student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Alert student not found")
+    ensure_user_can_edit_institution(user, student.institution_id)
+    if "resolved" in payload:
+        row.resolved = bool(payload["resolved"])
+    db.commit()
+    audit(db, user, "Updated retention alert", alert_id)
+    return {"id": row.id, "resolved": row.resolved}
+
+
+@app.get("/api/audit")
+def audit_log(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    return [{"id": row.id, "actor": row.actor, "role": row.role, "action": row.action, "details": row.details} for row in db.query(Audit).order_by(Audit.id.desc()).all()]
+
+
+@app.get("/api/operations")
+def operations(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    ids = scoped_institution_ids(db, user)
+    institutions = db.query(Institution).filter(Institution.id.in_(ids)).all()
+    configured_integrations = [
+        ("DOLE Labor Market Feed", "DOLE_FEED_URL", "DOLE_FEED_API_KEY"),
+        ("PESO Employment Registry", "PESO_FEED_URL", "PESO_FEED_API_KEY"),
+        ("DepEd Demand Registry", "DEPED_FEED_URL", "DEPED_FEED_API_KEY"),
+        ("PhilJobNet Vacancies", "PHILJOBNET_FEED_URL", "PHILJOBNET_FEED_API_KEY"),
+        ("Industry Vacancy Registry", "INDUSTRY_FEED_URL", "INDUSTRY_FEED_API_KEY"),
+    ]
+    integrations = [
+        {
+            "name": name,
+            "status": "Ready to sync" if os.getenv(url_key) else "Awaiting authorized feed URL",
+            "mode": "Authenticated JSON API",
+            "configured": bool(os.getenv(url_key)),
+        }
+        for name, url_key, _ in configured_integrations
+    ]
+    integrations.append({"name": "HEI Registrar Records", "status": "Database records active", "mode": "API / CSV import", "configured": True})
+    return {
+        "institutions": [{"id": row.id, "name": row.name, "province": row.province, "shortName": row.short_name, "campuses": row.campuses.split("|") if row.campuses else []} for row in institutions],
+        "integrations": integrations,
+        "compliance": {
+            setting.key.removeprefix("compliance.").replace("_", " ").title(): setting.value
+            for setting in db.query(SystemSetting).filter(SystemSetting.key.like("compliance.%")).all()
+        },
+        "dataCounts": {
+            "students": db.query(func.count(Student.id)).filter(Student.institution_id.in_(ids)).scalar() or 0,
+            "graduates": db.query(func.count(Graduate.id)).filter(Graduate.institution_id.in_(ids)).scalar() or 0,
+            "programs": db.query(func.count(Program.id)).filter(Program.institution_id.in_(ids)).scalar() or 0,
+        },
+    }
+
+
+@app.patch("/api/compliance")
+def update_compliance(payload: dict, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    allowed = {"Pending", "In progress", "Approved", "Prepared", "Draft"}
+    for label, value in payload.items():
+        key = "compliance." + label.strip().lower().replace(" ", "_")
+        if not isinstance(value, str) or value not in allowed:
+            raise HTTPException(status_code=422, detail=f"Invalid compliance status for {label}")
+        setting = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+        if not setting:
+            raise HTTPException(status_code=404, detail=f"Unknown compliance item: {label}")
+        setting.value = value
+    db.commit()
+    audit(db, user, "Updated compliance checklist", json.dumps(payload))
+    return {"updated": payload}
+
+
+@app.post("/api/integrations/sync/{provider}")
+def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst"})
+    settings = {
+        "dole": ("DOLE_FEED_URL", "DOLE_FEED_API_KEY", "DOLE"),
+        "peso": ("PESO_FEED_URL", "PESO_FEED_API_KEY", "PESO"),
+        "deped": ("DEPED_FEED_URL", "DEPED_FEED_API_KEY", "DepEd"),
+        "philjobnet": ("PHILJOBNET_FEED_URL", "PHILJOBNET_FEED_API_KEY", "PhilJobNet"),
+        "industry": ("INDUSTRY_FEED_URL", "INDUSTRY_FEED_API_KEY", "Industry Registry"),
+    }
+    if provider.lower() not in settings:
+        raise HTTPException(status_code=404, detail="Unknown feed provider")
+    url_key, key_key, source_name = settings[provider.lower()]
+    feed_url = os.getenv(url_key)
+    if not feed_url:
+        raise HTTPException(status_code=409, detail=f"{source_name} feed URL is not configured; obtain authorization and set {url_key}")
+    request = urllib.request.Request(feed_url, headers={"Accept": "application/json"})
+    api_key = os.getenv(key_key)
+    if api_key:
+        request.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 200:
+                raise HTTPException(status_code=502, detail=f"{source_name} returned HTTP {response.status}")
+            response_body = response.read(5_000_001)
+            if len(response_body) > 5_000_000:
+                raise HTTPException(status_code=502, detail=f"{source_name} response exceeds the 5 MB import limit")
+            payload = json.loads(response_body.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"{source_name} rejected the feed request (HTTP {exc.code})") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach {source_name} feed") from exc
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail=f"{source_name} did not return valid JSON") from exc
+
+    records = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if not isinstance(records, list):
+        raise HTTPException(status_code=422, detail="Feed response must be a JSON list or an object containing a data list")
+    normalized = []
+    seen_keys = set()
+    for index, item in enumerate(records):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=422, detail=f"Feed record {index + 1} is not an object")
+        try:
+            tags = item.get("skill_tags", item.get("skills", ""))
+            if isinstance(tags, list):
+                tags = ", ".join(str(tag) for tag in tags)
+            validated = LaborSignalCreate.model_validate({
+                "occupation": item["occupation"],
+                "category": item["category"],
+                "vacancies": item["vacancies"],
+                "monthly_growth": item.get("monthly_growth", item.get("monthlyGrowth", 0)),
+                "province": item["province"],
+                "source": item.get("source") or source_name,
+                "reporting_period": item.get("reporting_period", item.get("reportingPeriod", "Unspecified")),
+                "source_url": item.get("source_url", item.get("sourceUrl", "")),
+                "skill_tags": tags,
+            })
+            key = (validated.source.casefold(), validated.occupation.casefold(), validated.province.casefold(), validated.category.casefold())
+            if key in seen_keys:
+                raise HTTPException(status_code=422, detail=f"Feed contains duplicate record key at row {index + 1}")
+            seen_keys.add(key)
+            normalized.append(validated)
+        except (KeyError, TypeError, ValueError, ValidationError) as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(status_code=422, detail=f"Feed record {index + 1} is missing valid occupation/category/vacancies/province fields") from exc
+    updated = 0
+    for item in normalized:
+        existing = db.query(LaborSignal).filter(
+            func.lower(LaborSignal.source) == item.source.casefold(),
+            func.lower(LaborSignal.occupation) == item.occupation.casefold(),
+            func.lower(LaborSignal.province) == item.province.casefold(),
+            func.lower(LaborSignal.category) == item.category.casefold(),
+        ).first()
+        if existing:
+            existing.vacancies = item.vacancies
+            existing.monthly_growth = item.monthly_growth
+            existing.skill_tags = item.skill_tags
+            existing.reporting_period = item.reporting_period
+            existing.source_url = item.source_url
+            existing.source_type = "feed"
+            updated += 1
+        else:
+            db.add(LaborSignal(**item.model_dump(), source_type="feed"))
+    db.commit()
+    audit(db, user, "Synchronized labor feed", f"{source_name}: {len(normalized)} records, {updated} updated")
+    return {"provider": source_name, "imported": len(normalized) - updated, "updated": updated}
+
+
+def import_labor_signals_csv(content: str, user: dict, db: Session):
+    if len(content.encode("utf-8")) > 5_000_000:
+        raise HTTPException(status_code=413, detail="CSV import is limited to 5 MB")
+    reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff"), newline=""))
+    headers = reader.fieldnames or []
+    normalized_headers = [header.strip().casefold() if isinstance(header, str) else "" for header in headers]
+    if not normalized_headers or any(not header for header in normalized_headers):
+        raise HTTPException(status_code=422, detail="CSV must include a header row")
+    if len(normalized_headers) != len(set(normalized_headers)):
+        raise HTTPException(status_code=422, detail="CSV contains duplicate column names")
+    reader.fieldnames = normalized_headers
+    required_headers = {"occupation", "category", "vacancies", "province", "source", "reporting_period"}
+    allowed_headers = required_headers | {"monthly_growth", "skill_tags", "source_url"}
+    missing_headers = required_headers - set(normalized_headers)
+    if missing_headers:
+        raise HTTPException(status_code=422, detail=f"CSV is missing required columns: {', '.join(sorted(missing_headers))}")
+    extra_headers = set(normalized_headers) - allowed_headers
+    if extra_headers:
+        raise HTTPException(status_code=422, detail=f"Unsupported CSV columns: {', '.join(sorted(extra_headers))}. Only aggregated labor-signal fields are accepted.")
+
+    records = list(reader)
+    if not records:
+        raise HTTPException(status_code=422, detail="CSV has no data rows")
+    normalized = []
+    seen_keys = set()
+    for index, record in enumerate(records, start=2):
+        if None in record:
+            raise HTTPException(status_code=422, detail=f"CSV row {index} has more values than the header")
+        for optional_field in ("monthly_growth", "skill_tags", "source_url"):
+            if not record.get(optional_field):
+                record.pop(optional_field, None)
+        try:
+            item = LaborSignalCreate.model_validate(record)
+        except ValidationError as exc:
+            fields = ", ".join(
+                f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                for error in exc.errors()
+            )
+            raise HTTPException(status_code=422, detail=f"Labor-signal CSV row {index} is invalid: {fields}") from exc
+        key = (
+            item.source.casefold(),
+            item.occupation.casefold(),
+            item.province.casefold(),
+            item.category.casefold(),
+        )
+        if key in seen_keys:
+            raise HTTPException(status_code=422, detail=f"CSV contains a duplicate signal key at row {index}")
+        seen_keys.add(key)
+        normalized.append(item)
+    sources = {item.source.casefold() for item in normalized}
+    periods = {item.reporting_period.casefold() for item in normalized}
+    if len(sources) != 1 or len(periods) != 1:
+        raise HTTPException(status_code=422, detail="Each CSV must contain one source and one reporting period; upload separate snapshots for other sources or periods")
+
+    inserted = 0
+    updated = 0
+    imported_keys = set()
+    for item in normalized:
+        key = (item.source.casefold(), item.occupation.casefold(), item.province.casefold(), item.category.casefold())
+        imported_keys.add(key)
+        existing = db.query(LaborSignal).filter(
+            func.lower(LaborSignal.source) == item.source.casefold(),
+            func.lower(LaborSignal.occupation) == item.occupation.casefold(),
+            func.lower(LaborSignal.province) == item.province.casefold(),
+            func.lower(LaborSignal.category) == item.category.casefold(),
+        ).first()
+        values = item.model_dump()
+        if existing:
+            for field, value in values.items():
+                setattr(existing, field, value)
+            existing.source_type = "uploaded"
+            updated += 1
+        else:
+            db.add(LaborSignal(**values, source_type="uploaded"))
+            inserted += 1
+    removed = 0
+    for existing in db.query(LaborSignal).filter(
+        func.lower(LaborSignal.source) == normalized[0].source.casefold(),
+        LaborSignal.source_type == "uploaded",
+    ).all():
+        existing_key = (
+            existing.source.casefold(),
+            existing.occupation.casefold(),
+            existing.province.casefold(),
+            existing.category.casefold(),
+        )
+        if existing_key not in imported_keys:
+            db.delete(existing)
+            removed += 1
+    audit(db, user, "Imported labor signals CSV", f"{inserted} inserted, {updated} updated, {removed} stale uploaded rows removed")
+    return {"imported": inserted, "updated": updated, "removed": removed, "total": len(normalized)}
+
+
+@app.post("/api/import/{kind}")
+def import_csv(kind: str, payload: dict, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    if kind == "labor-signals":
+        require_roles(user, {"admin", "analyst"})
+    elif kind in {"students", "graduates"}:
+        require_roles(user, {"admin", "institution"})
+    else:
+        raise HTTPException(status_code=404, detail="Import type must be students, graduates, or labor-signals")
+    content = payload.get("csv")
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(status_code=422, detail="Provide CSV text in the csv field")
+    if kind == "labor-signals":
+        return import_labor_signals_csv(content, user, db)
+    if len(content.encode("utf-8")) > 5_000_000:
+        raise HTTPException(status_code=413, detail="CSV import is limited to 5 MB")
+    try:
+        records = list(csv.DictReader(io.StringIO(content)))
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail="Invalid CSV file") from exc
+    if not records:
+        raise HTTPException(status_code=422, detail="CSV has no data rows")
+    rows = []
+    try:
+        for record in records:
+            if kind == "students":
+                item = StudentCreate.model_validate(record)
+                ensure_user_can_edit_institution(user, item.institution_id)
+                validate_program_institution(db, item.program_id, item.institution_id)
+                rows.append(Student(**student_values(item)))
+            else:
+                item = GraduateCreate.model_validate(record)
+                ensure_user_can_edit_institution(user, item.institution_id)
+                validate_program_institution(db, item.program_id, item.institution_id)
+                rows.append(Graduate(**item.model_dump()))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="CSV row validation failed; check required fields, value ranges, and consent flags") from exc
+    existing_ids = {row[0] for row in db.query((Student if kind == "students" else Graduate).id).filter((Student if kind == "students" else Graduate).id.in_([item.id for item in rows])).all()}
+    if existing_ids:
+        raise HTTPException(status_code=409, detail=f"Record IDs already exist: {', '.join(sorted(existing_ids))}")
+    db.add_all(rows)
+    db.commit()
+    audit(db, user, f"Imported {kind} CSV", f"{len(rows)} rows")
+    return {"imported": len(rows)}
+
+
+@app.get("/api/export/{kind}.csv")
+def export_csv(kind: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    if kind not in {"students", "graduates"}:
+        raise HTTPException(status_code=404, detail="Export type must be students or graduates")
+    model = Student if kind == "students" else Graduate
+    ids = scoped_institution_ids(db, user)
+    rows = db.query(model).filter(model.institution_id.in_(ids)).all()
+    output = io.StringIO()
+    fields = ["id", "name", "institution_id", "program_id", "year_level", "gpa", "attendance", "milestones", "status"] if kind == "students" else ["id", "name", "institution_id", "program_id", "graduation_year", "employed", "matched", "occupation", "skill_tags"]
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({field: getattr(row, field) for field in fields})
+    audit(db, user, f"Exported {kind} CSV", f"{len(rows)} rows")
+    return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{kind}.csv"'})
+
+
+@app.get("/api/reports/summary")
+def summary_report(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    ids = scoped_institution_ids(db, user)
+    programs = db.query(Program).filter(Program.institution_id.in_(ids)).all()
+    graduates = db.query(Graduate).filter(Graduate.institution_id.in_(ids)).all()
+    open_alerts = db.query(func.count(Alert.id)).join(Student, Alert.student_id == Student.id).filter(Student.institution_id.in_(ids), Alert.resolved.is_(False)).scalar() or 0
+    employed = sum(1 for row in graduates if row.employed)
+    matched = sum(1 for row in graduates if row.matched)
+    report = {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "region": "Negros Island Region",
+        "institutions": len(ids),
+        "studentCount": db.query(func.count(Student.id)).filter(Student.institution_id.in_(ids)).scalar() or 0,
+        "graduateCount": len(graduates),
+        "employmentRate": round(employed / len(graduates) * 100, 1) if graduates else 0,
+        "matchRate": round(matched / employed * 100, 1) if employed else 0,
+        "programCount": len(programs),
+        "openAlerts": open_alerts,
+    }
+    audit(db, user, "Generated summary report", "NIR pilot summary")
+    return report

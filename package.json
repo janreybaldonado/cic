@@ -1,0 +1,12 @@
+{
+  "name": "negros-graduate-supply-demand-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Graduate supply and demand management system for the Negros Island Region HEI network",
+  "scripts": {
+    "dev": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "preview": "npm --prefix frontend run preview",
+    "backend": "python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8001"
+  }
+}

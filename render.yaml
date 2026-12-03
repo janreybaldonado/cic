@@ -1,0 +1,75 @@
+services:
+  - type: web
+    name: nir-gsds-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: alembic upgrade head && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /openapi.json
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: nir-gsds-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: INITIAL_ADMIN_PASSWORD
+        sync: false
+      - key: PII_ENCRYPTION_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USERNAME
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: SMS_API_URL
+        sync: false
+      - key: SMS_API_KEY
+        sync: false
+      - key: FRONTEND_ORIGINS
+        fromService:
+          name: nir-gsds-web
+          type: web
+          property: host
+      - key: DOLE_FEED_URL
+        sync: false
+      - key: DOLE_FEED_API_KEY
+        sync: false
+      - key: PESO_FEED_URL
+        sync: false
+      - key: PESO_FEED_API_KEY
+        sync: false
+      - key: DEPED_FEED_URL
+        sync: false
+      - key: DEPED_FEED_API_KEY
+        sync: false
+      - key: PHILJOBNET_FEED_URL
+        sync: false
+      - key: PHILJOBNET_FEED_API_KEY
+        sync: false
+      - key: INDUSTRY_FEED_URL
+        sync: false
+      - key: INDUSTRY_FEED_API_KEY
+        sync: false
+
+  - type: web
+    name: nir-gsds-web
+    runtime: static
+    buildCommand: npm ci --prefix frontend && npm run build --prefix frontend
+    staticPublishPath: frontend/dist
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          name: nir-gsds-api
+          type: web
+          property: host
+
+databases:
+  - name: nir-gsds-db
+    plan: free
+    postgresMajorVersion: "16"
