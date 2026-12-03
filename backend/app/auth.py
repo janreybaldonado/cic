@@ -1,7 +1,7 @@
 import hashlib
 import hmac
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from jose import jwt
 
@@ -31,6 +31,6 @@ def create_token(subject: str, role: str, institution_id: str | None) -> str:
         "sub": subject,
         "role": role,
         "institution_id": institution_id,
-        "exp": datetime.utcnow() + timedelta(hours=8),
+        "exp": datetime.now(timezone.utc) + timedelta(hours=8),
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)

@@ -3,10 +3,27 @@ import os
 from sqlalchemy.orm import Session
 
 from .auth import hash_password
-from .models import Alert, Graduate, Institution, LaborSignal, Program, Student, SystemSetting, User
+from .models import Alert, Audit, Graduate, Institution, LaborSignal, Program, Student, SystemSetting, User
 
+PRODUCTION_DEMO_USER_EMAILS = (
+    "chmsu.registrar@example.test",
+    "labor.analyst@example.test",
+)
 
 def seed_database(db: Session):
+    if os.getenv("RENDER"):
+        demo_users = db.query(User).filter(User.email.in_(PRODUCTION_DEMO_USER_EMAILS)).all()
+        for demo_user in demo_users:
+            db.add(Audit(
+                actor="System",
+                role="system",
+                action="Removed production demo account",
+                details=demo_user.email,
+            ))
+            db.delete(demo_user)
+        if demo_users:
+            db.commit()
+
     if db.query(Institution).first():
         existing_settings = {setting.key for setting in db.query(SystemSetting).all()}
         for key, value in {
@@ -68,11 +85,15 @@ def seed_database(db: Session):
         Alert(id="a-2", student_id="2026-003", severity="High", message="Critical milestone missed and low attendance.", resolved=False),
         Alert(id="a-3", student_id="2026-004", severity="Medium", message="One milestone incomplete.", resolved=False),
     ])
-    db.add_all([
+    users = [
         User(id="u-1", username="admin", email="nir.admin@example.test", password_hash=hash_password(initial_admin_password), name="NIR Regional Administrator", role="admin"),
-        User(id="u-2", username="chmsu", email="chmsu.registrar@example.test", password_hash=hash_password("chmsu123"), name="CHMSU Registrar", role="institution", institution_id="chmsu"),
-        User(id="u-3", username="analyst", email="labor.analyst@example.test", password_hash=hash_password("analyst123"), name="Labor Market Analyst", role="analyst"),
-    ])
+    ]
+    if not os.getenv("RENDER"):
+        users.extend([
+            User(id="u-2", username="chmsu", email="chmsu.registrar@example.test", password_hash=hash_password("chmsu123"), name="CHMSU Registrar", role="institution", institution_id="chmsu"),
+            User(id="u-3", username="analyst", email="labor.analyst@example.test", password_hash=hash_password("analyst123"), name="Labor Market Analyst", role="analyst"),
+        ])
+    db.add_all(users)
     db.add_all([
         SystemSetting(key="compliance.irb", value="Pending"),
         SystemSetting(key="compliance.data_privacy", value="Pending"),

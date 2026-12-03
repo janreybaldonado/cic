@@ -53,16 +53,23 @@ security = HTTPBearer()
 
 def current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
 ):
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
-        return {
-            "id": payload["sub"],
-            "role": payload["role"],
-            "institution_id": payload.get("institution_id"),
-        }
     except JWTError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token") from exc
+    user_id = payload.get("sub")
+    if not isinstance(user_id, str) or not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
+    account = db.query(User).filter(User.id == user_id).first()
+    if not account:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account no longer exists")
+    return {
+        "id": account.id,
+        "role": account.role,
+        "institution_id": account.institution_id,
+    }
 
 
 def require_roles(user: dict, roles: set[str]):
@@ -396,6 +403,8 @@ def update_student(student_id: str, body: StudentCreate, user: dict = Depends(cu
     row = db.query(Student).filter(Student.id == student_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Student not found")
+    if body.id != student_id:
+        raise HTTPException(status_code=422, detail="Student ID cannot be changed")
     ensure_user_can_edit_institution(user, row.institution_id)
     ensure_user_can_edit_institution(user, body.institution_id)
     validate_program_institution(db, body.program_id, body.institution_id)
@@ -456,6 +465,8 @@ def update_graduate(graduate_id: str, body: GraduateCreate, user: dict = Depends
     row = db.query(Graduate).filter(Graduate.id == graduate_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="Graduate not found")
+    if body.id != graduate_id:
+        raise HTTPException(status_code=422, detail="Graduate ID cannot be changed")
     ensure_user_can_edit_institution(user, row.institution_id)
     ensure_user_can_edit_institution(user, body.institution_id)
     validate_program_institution(db, body.program_id, body.institution_id)
@@ -577,6 +588,8 @@ def delete_program(program_id: str, user: dict = Depends(current_user), db: Sess
         raise HTTPException(status_code=404, detail="Program not found")
     if db.query(Student).filter(Student.program_id == program_id).first() or db.query(Graduate).filter(Graduate.program_id == program_id).first():
         raise HTTPException(status_code=409, detail="Cannot delete a program with student or graduate records")
+    if db.query(CapacityPlan).filter(CapacityPlan.program_id == program_id).first():
+        raise HTTPException(status_code=409, detail="Cannot delete a program with capacity plans")
     db.delete(row)
     db.commit()
     audit(db, user, "Deleted academic program", program_id)
@@ -717,6 +730,8 @@ def delete_institution(institution_id: str, user: dict = Depends(current_user), 
         raise HTTPException(status_code=404, detail="Institution not found")
     if db.query(Program).filter(Program.institution_id == institution_id).first():
         raise HTTPException(status_code=409, detail="Cannot delete an institution with program records")
+    if db.query(User).filter(User.institution_id == institution_id).first():
+        raise HTTPException(status_code=409, detail="Cannot delete an institution with assigned user accounts")
     db.delete(row)
     db.commit()
     audit(db, user, "Deleted institution", institution_id)
@@ -835,8 +850,9 @@ def resolve_alert(alert_id: str, payload: dict, user: dict = Depends(current_use
     if not student:
         raise HTTPException(status_code=404, detail="Alert student not found")
     ensure_user_can_edit_institution(user, student.institution_id)
-    if "resolved" in payload:
-        row.resolved = bool(payload["resolved"])
+    if not isinstance(payload.get("resolved"), bool):
+        raise HTTPException(status_code=422, detail="resolved must be a boolean")
+    row.resolved = payload["resolved"]
     db.commit()
     audit(db, user, "Updated retention alert", alert_id)
     return {"id": row.id, "resolved": row.resolved}
@@ -1132,8 +1148,11 @@ def import_csv(kind: str, payload: dict, user: dict = Depends(current_user), db:
 
 @app.get("/api/export/{kind}.csv")
 def export_csv(kind: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
-    require_roles(user, {"admin", "analyst", "institution"})
-    if kind not in {"students", "graduates"}:
+    if kind == "students":
+        require_roles(user, {"admin", "institution"})
+    elif kind == "graduates":
+        require_roles(user, {"admin", "analyst", "institution"})
+    else:
         raise HTTPException(status_code=404, detail="Export type must be students or graduates")
     model = Student if kind == "students" else Graduate
     ids = scoped_institution_ids(db, user)

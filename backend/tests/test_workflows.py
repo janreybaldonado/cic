@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -14,13 +15,115 @@ os.environ.pop("RENDER", None)
 
 from app import main
 from app.db import Base, SessionLocal, engine
-from app.models import Alert, LaborSignal, NotificationDelivery, Program, Student, User
+from app.models import Alert, CapacityPlan, Institution, LaborSignal, NotificationDelivery, Program, Student, User
 from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, SkillTagsUpdate, StudentCreate, UserCreate
 from app.privacy import decrypt_contact
 from app.seed import seed_database
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_production_seed_removes_demo_users_from_existing_database(self):
+        with patch.dict(os.environ, {"RENDER": "true", "INITIAL_ADMIN_PASSWORD": "production-admin-password"}):
+            seed_database(self.db)
+
+        emails = {user.email for user in self.db.query(User).all()}
+        self.assertIn("nir.admin@example.test", emails)
+        self.assertNotIn("chmsu.registrar@example.test", emails)
+        self.assertNotIn("labor.analyst@example.test", emails)
+
+    def test_fresh_production_seed_does_not_create_demo_users(self):
+        production_engine = create_engine("sqlite://")
+        Base.metadata.create_all(bind=production_engine)
+        production_db = sessionmaker(bind=production_engine)()
+        try:
+            with patch.dict(os.environ, {"RENDER": "true", "INITIAL_ADMIN_PASSWORD": "production-admin-password"}):
+                seed_database(production_db)
+            self.assertEqual(
+                {user.email for user in production_db.query(User).all()},
+                {"nir.admin@example.test"},
+            )
+        finally:
+            production_db.close()
+            production_engine.dispose()
+
+    def test_current_user_uses_database_role_and_rejects_deleted_accounts(self):
+        token = main.create_token("u-3", "admin", "chmsu")
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+        user = main.current_user(credentials, self.db)
+        self.assertEqual(user["role"], "analyst")
+        self.assertIsNone(user["institution_id"])
+
+        deleted_user = self.db.query(User).filter_by(id="u-3").one()
+        self.db.delete(deleted_user)
+        self.db.commit()
+        with self.assertRaises(HTTPException) as error:
+            main.current_user(credentials, self.db)
+        self.assertEqual(error.exception.status_code, 401)
+
+    def test_analyst_cannot_export_student_csv(self):
+        analyst = {"id": "u-3", "role": "analyst", "institution_id": None}
+        with self.assertRaises(HTTPException) as error:
+            main.export_csv("students", analyst, self.db)
+        self.assertEqual(error.exception.status_code, 403)
+
+        graduate_export = main.export_csv("graduates", analyst, self.db)
+        self.assertEqual(graduate_export.media_type, "text/csv")
+
+    def test_record_update_rejects_path_and_body_id_mismatch(self):
+        student = StudentCreate(
+            id="renamed-student", name="Ana Dela Cruz", institution_id="chmsu", program_id="bsit",
+            year_level=3, gpa=1.9, attendance=72, milestones=2,
+        )
+        with self.assertRaises(HTTPException) as student_error:
+            main.update_student("2026-001", student, self.user, self.db)
+        self.assertEqual(student_error.exception.status_code, 422)
+
+        graduate = GraduateCreate(
+            id="renamed-graduate", name="Rina Mendoza", institution_id="chmsu", program_id="bsit",
+            graduation_year=2025, employed=True, matched=True, occupation="Software Developer",
+        )
+        with self.assertRaises(HTTPException) as graduate_error:
+            main.update_graduate("grad-1", graduate, self.user, self.db)
+        self.assertEqual(graduate_error.exception.status_code, 422)
+
+    def test_alert_resolution_requires_a_boolean(self):
+        with self.assertRaises(HTTPException) as error:
+            main.resolve_alert("a-1", {"resolved": "false"}, self.user, self.db)
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertFalse(self.db.query(Alert).filter_by(id="a-1").one().resolved)
+
+    def test_delete_program_rejects_existing_capacity_plan(self):
+        self.db.add(Program(
+            id="empty-program", institution_id="chmsu", name="Empty Program", category="Other",
+            graduates=0, employed=0, underemployed=0, enrollment=0, base_capacity=0, demand=0,
+        ))
+        self.db.add(CapacityPlan(
+            id="plan-empty", program_id="empty-program", academic_year="2026-2027", term="First",
+            proposed_capacity=0, status="Proposed", rationale="Test plan", created_by="u-1",
+        ))
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as error:
+            main.delete_program("empty-program", self.user, self.db)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_delete_institution_rejects_assigned_user_accounts(self):
+        self.db.add(Institution(
+            id="empty-institution", name="Empty Institution", province="Negros Occidental",
+            short_name="EI", campuses="",
+        ))
+        self.db.add(User(
+            id="u-empty", username="empty-registrar", email="empty.registrar@example.test",
+            password_hash="unused", name="Empty Institution Registrar", role="institution",
+            institution_id="empty-institution",
+        ))
+        self.db.commit()
+
+        with self.assertRaises(HTTPException) as error:
+            main.delete_institution("empty-institution", self.user, self.db)
+        self.assertEqual(error.exception.status_code, 409)
+
     def test_seed_database_inserts_alerts_after_students_with_foreign_keys_enabled(self):
         seed_engine = create_engine("sqlite://")
 
