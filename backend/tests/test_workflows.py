@@ -18,7 +18,7 @@ os.environ.pop("RENDER", None)
 
 from app import main
 from app.db import Base, SessionLocal, engine
-from app.models import Alert, CapacityPlan, EmploymentIndicator, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, User
+from app.models import Alert, CapacityPlan, EmploymentIndicator, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, SystemSetting, User
 from app.schemas import AccountEmailUpdate, AnalyticsSettingsUpdate, CapacityPlanApproval, CapacityPlanGenerate, EmploymentIndicatorCreate, GraduateCreate, LaborSignalCreate, LoginRequest, PasswordResetConfirm, PasswordResetRequest, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
 from app.privacy import decrypt_contact
 from app.seed import seed_database
@@ -624,6 +624,22 @@ class WorkflowTests(unittest.TestCase):
             )
         send_email.assert_called_once()
         self.assertEqual(send_email.call_args.args[0], "Janrey.baldonado@chmsu.edu.ph")
+
+    def test_password_reset_enforces_resend_cooldown_without_disclosing_account(self):
+        with patch.dict(os.environ, {
+            "BREVO_API_KEY": "test-brevo-api-key",
+            "BREVO_FROM": "Janrey.baldonado@chmsu.edu.ph",
+            "FRONTEND_ORIGINS": "https://nir-gsds-web.onrender.com",
+        }), patch("app.main.send_account_email", return_value=True) as send_email:
+            first = main.request_password_reset(PasswordResetRequest(email="nir.admin@example.test"), self.db)
+            second = main.request_password_reset(PasswordResetRequest(email="NIR.ADMIN@example.test"), self.db)
+
+        self.assertEqual(first["retry_after_seconds"], 60)
+        self.assertGreater(second["retry_after_seconds"], 0)
+        self.assertLessEqual(second["retry_after_seconds"], 60)
+        self.assertEqual(first["message"], second["message"])
+        send_email.assert_called_once()
+        self.assertEqual(self.db.query(SystemSetting).filter(SystemSetting.key.like("password_reset_request:%")).count(), 1)
 
     def test_password_reset_request_returns_generic_message_for_unknown_email(self):
         with patch.dict(os.environ, {"SMTP_HOST": "smtp.example.test", "SMTP_FROM": "noreply@example.test"}), \

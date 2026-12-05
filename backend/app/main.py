@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import hmac
 import io
 import logging
 import json
@@ -332,6 +333,9 @@ def send_account_email(recipient: str, subject: str, content: str):
                     return True
                 logger.warning("Brevo email API returned HTTP %s", response.status)
                 return False
+        except urllib.error.HTTPError as exc:
+            logger.warning("Brevo email API rejected delivery (HTTP %s)", exc.code)
+            return False
         except (OSError, ValueError, urllib.error.URLError) as exc:
             logger.warning("Brevo email delivery failed (%s)", type(exc).__name__)
             return False
@@ -369,11 +373,34 @@ def send_account_email(recipient: str, subject: str, content: str):
 
 @app.post("/api/auth/password-reset/request")
 def request_password_reset(body: PasswordResetRequest, db: Session = Depends(get_db)):
+    cooldown_seconds = 60
+    now = datetime.now(timezone.utc).timestamp()
+    cooldown_key = "password_reset_request:" + hmac.new(SECRET_KEY.encode("utf-8"), body.email.encode("utf-8"), hashlib.sha256).hexdigest()
+    cooldown = db.query(SystemSetting).filter(SystemSetting.key == cooldown_key).first()
+    if cooldown:
+        try:
+            remaining = cooldown_seconds - int(now - float(cooldown.value))
+        except (TypeError, ValueError):
+            remaining = 0
+        if remaining > 0:
+            logger.info("Password reset request suppressed by resend cooldown")
+            return {
+                "message": "If an account matches that email and email delivery is configured, a password reset link will be sent.",
+                "retry_after_seconds": remaining,
+            }
+        cooldown.value = str(now)
+    else:
+        cooldown = SystemSetting(key=cooldown_key, value=str(now))
+        db.add(cooldown)
+    db.commit()
+
     # PasswordResetRequest case-folds addresses; compare against the stored
     # address the same way so mixed-case account emails still resolve.
     account = db.query(User).filter(func.lower(User.email) == body.email).first()
     brevo_configured = os.getenv("BREVO_API_KEY") and os.getenv("BREVO_FROM")
     smtp_configured = all(os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "SMTP_USERNAME", "SMTP_PASSWORD"))
+    delivery_attempted = False
+    delivery_succeeded = False
     if account and (brevo_configured or smtp_configured):
         token = jwt.encode({
             "sub": account.id,
@@ -384,12 +411,24 @@ def request_password_reset(body: PasswordResetRequest, db: Session = Depends(get
         frontend_origin = next((origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGINS", "").split(",") if origin.strip()), "")
         if frontend_origin:
             reset_link = f"{frontend_origin}/#reset={token}"
-            send_account_email(
+            delivery_attempted = True
+            delivery_succeeded = send_account_email(
                 account.email,
                 "Reset your NIR GSDS password",
                 f"A password reset was requested for your NIR Graduate Supply and Demand account.\n\nUse this one-time link within 30 minutes to choose a new password:\n{reset_link}\n\nIf you did not request this, you can ignore this email.",
             )
-    return {"message": "If an account matches that email and email delivery is configured, a password reset link will be sent."}
+    if not account:
+        logger.info("Password reset email skipped: no matching account")
+    elif not (brevo_configured or smtp_configured):
+        logger.warning("Password reset email skipped: no email provider configured")
+    elif not frontend_origin:
+        logger.warning("Password reset email skipped: FRONTEND_ORIGINS is not configured")
+    else:
+        logger.info("Password reset email delivery finished (attempted=%s, succeeded=%s, provider=%s)", delivery_attempted, delivery_succeeded, "brevo" if brevo_configured else "smtp")
+    return {
+        "message": "If an account matches that email and email delivery is configured, a password reset link will be sent.",
+        "retry_after_seconds": cooldown_seconds,
+    }
 
 
 @app.post("/api/auth/password-reset/confirm")

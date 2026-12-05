@@ -246,6 +246,7 @@ export default function App() {
   const [resetToken, setResetToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("reset") || "");
   const [authMessage, setAuthMessage] = useState("");
   const [authPending, setAuthPending] = useState(false);
+  const [resetCooldownSeconds, setResetCooldownSeconds] = useState(0);
   const [actionError, setActionError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
   const [pendingActions, setPendingActions] = useState<Record<string, boolean>>({});
@@ -290,6 +291,12 @@ export default function App() {
   }
 
   useEffect(() => { refresh(); }, [token, user?.role]);
+
+  useEffect(() => {
+    if (resetCooldownSeconds <= 0) return;
+    const timer = window.setTimeout(() => setResetCooldownSeconds((seconds) => Math.max(0, seconds - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [resetCooldownSeconds]);
 
   async function runAction(key: string, pendingLabel: string, successMessage: string, action: () => Promise<unknown>) {
     if (pendingActionKeys.current.has(key)) return;
@@ -341,6 +348,7 @@ export default function App() {
     try {
       const result = await api("/api/auth/password-reset/request", { method: "POST", body: JSON.stringify({ email: form.get("email") }) });
       setAuthMessage(result.message);
+      setResetCooldownSeconds(Math.max(0, Number(result.retry_after_seconds) || 60));
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : "Could not request a password reset");
     } finally {
@@ -709,7 +717,8 @@ export default function App() {
           <label className="mt-4 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="email" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
           {authMessage && <p role="status" className="mt-3 text-sm text-emerald-700">{authMessage}</p>}
           {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
-          <button disabled={authPending} className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white disabled:cursor-wait disabled:opacity-70">{authPending ? "Sending reset link…" : "Send reset link"}</button>
+          <button disabled={authPending || resetCooldownSeconds > 0} className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white disabled:cursor-wait disabled:opacity-70">{authPending ? "Sending reset link…" : resetCooldownSeconds > 0 ? `Resend available in ${resetCooldownSeconds}s` : "Send reset link"}</button>
+          <p className="mt-2 text-xs text-slate-500" role="status" aria-live="polite">{resetCooldownSeconds > 0 ? `For your security, you can request another link in ${resetCooldownSeconds} seconds. Check your inbox and spam folder.` : "Check your inbox and spam folder after requesting a link."}</p>
           <button type="button" disabled={authPending} onClick={() => { setAuthView("login"); setAuthMessage(""); setLoginError(""); }} className="mt-3 w-full text-sm text-blue-700 underline disabled:opacity-50">Back to sign in</button>
         </form> : <form onSubmit={login}>
           <label className="mt-6 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="username" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
