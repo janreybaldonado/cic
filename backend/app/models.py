@@ -78,6 +78,19 @@ class LaborSignal(Base):
     skill_tags = Column(Text, nullable=False, default="")
 
 
+class EmploymentIndicator(Base):
+    __tablename__ = "employment_indicators"
+    __table_args__ = (UniqueConstraint("source", "geography", "occupation_group", "year", name="uq_employment_indicator_observation"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    geography = Column(String(120), nullable=False)
+    occupation_group = Column(String(160), nullable=False)
+    year = Column(Integer, nullable=False)
+    employed_persons = Column(Float, nullable=False)
+    source = Column(String(200), nullable=False)
+    source_url = Column(String(1000), nullable=False)
+    unit = Column(String(40), nullable=False, default="persons")
+
+
 class CapacityPlan(Base):
     __tablename__ = "capacity_plans"
     __table_args__ = (UniqueConstraint("program_id", "academic_year", "term", name="uq_capacity_plan_period"),)
@@ -113,6 +126,19 @@ class Alert(Base):
     severity = Column(String, nullable=False)
     message = Column(Text, nullable=False)
     resolved = Column(Boolean, default=False)
+
+
+class Intervention(Base):
+    __tablename__ = "interventions"
+    id = Column(String, primary_key=True)
+    student_id = Column(String, ForeignKey("students.id"), nullable=False)
+    alert_id = Column(String, ForeignKey("alerts.id"), nullable=True)
+    intervention_type = Column(String(100), nullable=False)
+    notes = Column(Text, nullable=False, default="")
+    status = Column(String(20), nullable=False, default="Planned")
+    follow_up_date = Column(Date, nullable=True)
+    created_by = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 class User(Base):

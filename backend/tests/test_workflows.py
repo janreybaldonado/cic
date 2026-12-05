@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -17,8 +18,8 @@ os.environ.pop("RENDER", None)
 
 from app import main
 from app.db import Base, SessionLocal, engine
-from app.models import Alert, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, User
-from app.schemas import CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, LaborSignalCreate, LoginRequest, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
+from app.models import Alert, CapacityPlan, EmploymentIndicator, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, User
+from app.schemas import AccountEmailUpdate, AnalyticsSettingsUpdate, CapacityPlanApproval, CapacityPlanGenerate, EmploymentIndicatorCreate, GraduateCreate, LaborSignalCreate, LoginRequest, PasswordResetConfirm, PasswordResetRequest, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
 from app.privacy import decrypt_contact
 from app.seed import seed_database
 
@@ -96,6 +97,47 @@ class WorkflowTests(unittest.TestCase):
                 program_id="bsit", graduation_year=2025, employed=False, matched=True,
                 occupation="Software Developer",
             )
+
+    def test_analytics_settings_are_persisted_admin_only_and_used_by_dashboard(self):
+        settings = AnalyticsSettingsUpdate(
+            demand_z_score_method="sample",
+            skill_z_score_method="sample",
+            capacity_demand_weight=0.12,
+            capacity_min_adjustment=-0.2,
+            capacity_max_adjustment=0.3,
+            placement_rate_floor=0.4,
+            placement_rate_ceiling=0.95,
+            placement_weight=0.2,
+            reduce_intake_ratio=1.4,
+            increase_intake_ratio=0.7,
+        )
+        main.update_analytics_settings(settings, self.user, self.db)
+        loaded = main.read_analytics_settings(self.user, self.db)
+        self.assertEqual(loaded["demand_z_score_method"], "sample")
+        self.assertEqual(loaded["capacity_demand_weight"], 0.12)
+        self.assertEqual(loaded["placement_rate_ceiling"], 0.95)
+        self.assertEqual(main.dashboard(self.user, self.db)["zScoreAnalytics"]["method"], "Sample standard deviation")
+
+        with self.assertRaises(HTTPException) as error:
+            main.update_analytics_settings(settings, {"id": "u-3", "role": "analyst", "institution_id": None}, self.db)
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_analytics_settings_reject_inconsistent_thresholds(self):
+        with self.assertRaises(ValueError):
+            AnalyticsSettingsUpdate(
+                demand_z_score_method="population", skill_z_score_method="population",
+                capacity_demand_weight=0.08, capacity_min_adjustment=-0.15, capacity_max_adjustment=0.25,
+                placement_rate_floor=0.5, placement_rate_ceiling=1, placement_weight=0.15,
+                reduce_intake_ratio=0.8, increase_intake_ratio=0.9,
+            )
+
+    def test_zero_demand_is_reported_as_undefined_and_oversupply_is_flagged(self):
+        program = self.db.query(Program).filter_by(id="bsit").one()
+        program.demand = 0
+        self.db.commit()
+        row = next(item for item in main.dashboard(self.user, self.db)["recommendations"] if item["id"] == "bsit")
+        self.assertIsNone(row["supplyDemandRatio"])
+        self.assertEqual(row["status"], "Reduce intake")
 
     def test_unemployed_legacy_match_does_not_inflate_match_rate(self):
         self.db.add(Graduate(
@@ -207,6 +249,7 @@ class WorkflowTests(unittest.TestCase):
             monthly_growth=2,
             province="Negros Occidental",
             source="Authorized test registry",
+            reporting_period="2026-Q1",
             skill_tags="Python, SQL",
         )
         main.add_labor_signal(signal, self.user, self.db)
@@ -263,6 +306,49 @@ class WorkflowTests(unittest.TestCase):
         plan = next(row for row in generated["plans"] if row["programId"] == "new-program")
         approved = main.approve_capacity_plan(plan["id"], CapacityPlanApproval(approved_capacity=plan["proposedCapacity"]), self.user, self.db)
         self.assertEqual(approved["status"], "Approved")
+
+    def test_employment_indicator_import_normalizes_units_and_stays_separate_from_vacancies(self):
+        content = (
+            "geography,occupation_group,year,value,unit,source,source_url\n"
+            "Negros Island Region,Professionals,2023,125.5,thousands,PSA OpenSTAT Table 11.9,https://openstat.psa.gov.ph/table\n"
+            "Negros Island Region,Managers,2023,42,thousands,PSA OpenSTAT Table 11.9,https://openstat.psa.gov.ph/table\n"
+        )
+        before_vacancies = self.db.query(LaborSignal).count()
+        result = main.import_employment_indicators_csv(content, self.user, self.db)
+        self.assertEqual((result["imported"], result["updated"], result["usedForVacancyZScores"]), (2, 0, False))
+        professional = self.db.query(EmploymentIndicator).filter_by(occupation_group="Professionals").one()
+        self.assertAlmostEqual(professional.employed_persons, 125500)
+        self.assertEqual(professional.unit, "persons")
+        self.assertEqual(self.db.query(LaborSignal).count(), before_vacancies)
+        updated = content.replace("125.5,thousands", "130,thousands")
+        second_result = main.import_employment_indicators_csv(updated, self.user, self.db)
+        self.assertEqual((second_result["imported"], second_result["updated"]), (0, 2))
+        self.assertAlmostEqual(professional.employed_persons, 130000)
+
+    def test_employment_indicator_import_rejects_duplicate_observations_and_non_https_provenance(self):
+        duplicated = (
+            "geography,occupation_group,year,value,unit,source,source_url\n"
+            "NIR,Managers,2023,2,thousands,PSA,https://openstat.psa.gov.ph/table\n"
+            "NIR,Managers,2023,3,thousands,PSA,https://openstat.psa.gov.ph/table\n"
+        )
+        with self.assertRaises(HTTPException) as error:
+            main.import_employment_indicators_csv(duplicated, self.user, self.db)
+        self.assertEqual(error.exception.status_code, 422)
+        invalid_url = duplicated.splitlines()[0] + "\nNIR,Managers,2023,2,thousands,PSA,http://openstat.psa.gov.ph/table\n"
+        with self.assertRaises(HTTPException) as error:
+            main.import_employment_indicators_csv(invalid_url, self.user, self.db)
+        self.assertEqual(error.exception.status_code, 422)
+
+    def test_vacancy_signals_reject_non_nir_geography(self):
+        with self.assertRaises(ValueError):
+            LaborSignalCreate(
+                occupation="Software Developer",
+                category="IT",
+                vacancies=10,
+                province="Philippines",
+                source="PSA national benchmark",
+                reporting_period="2026-Q1",
+            )
 
     def test_labor_signal_csv_replaces_uploaded_source_snapshot(self):
         first_csv = (
@@ -325,13 +411,60 @@ class WorkflowTests(unittest.TestCase):
                 with patch("app.main.urllib.request.urlopen", return_value=response):
                     result = main.sync_labor_feed("peso", self.user, self.db)
             if period == "2026-Q1":
-                self.assertEqual(result, {"provider": "PESO", "imported": 1, "updated": 0})
+                self.assertEqual(result["provider"], "PESO")
+                self.assertEqual(result["imported"], 1)
+                self.assertEqual(result["updated"], 0)
             else:
-                self.assertEqual(result, {"provider": "PESO", "imported": 0, "updated": 1})
+                self.assertEqual(result["provider"], "PESO")
+                self.assertEqual(result["imported"], 0)
+                self.assertEqual(result["updated"], 1)
+            self.assertTrue(result["syncedAt"])
 
         feed_signals = self.db.query(LaborSignal).filter_by(source="PESO", source_type="feed").all()
         self.assertEqual(len(feed_signals), 1)
         self.assertEqual(feed_signals[0].reporting_period, "2026-Q2")
+
+    def test_labor_feed_requires_https_and_reporting_period(self):
+        with patch.dict(os.environ, {"PESO_FEED_URL": "http://feed.example.test", "PESO_FEED_API_KEY": ""}):
+            with self.assertRaises(HTTPException) as insecure_error:
+                main.sync_labor_feed("peso", self.user, self.db)
+        self.assertEqual(insecure_error.exception.status_code, 409)
+
+        response = MagicMock()
+        response.status = 200
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        response.read.return_value = b'[{"occupation":"Data Analyst","category":"IT","vacancies":12,"province":"Negros Occidental"}]'
+        with patch.dict(os.environ, {"PESO_FEED_URL": "https://feed.example.test", "PESO_FEED_API_KEY": ""}):
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                with self.assertRaises(HTTPException) as period_error:
+                    main.sync_labor_feed("peso", self.user, self.db)
+        self.assertEqual(period_error.exception.status_code, 422)
+
+    def test_operations_reports_demo_and_validated_data_coverage_without_secrets(self):
+        with patch.dict(os.environ, {"PESO_FEED_URL": "https://feed.example.test", "PESO_FEED_API_KEY": "do-not-return-this"}):
+            result = main.operations(self.user, self.db)
+        self.assertGreater(result["dataReadiness"]["demoLaborSignalCount"], 0)
+        self.assertEqual(result["dataReadiness"]["laborSignalCount"], 4)
+        peso = next(row for row in result["integrations"] if row["name"] == "PESO Employment Registry")
+        self.assertTrue(peso["configured"])
+        self.assertTrue(peso["credentialConfigured"])
+        self.assertNotIn("do-not-return-this", str(result))
+
+    def test_successful_feed_sync_is_visible_in_operations(self):
+        response = MagicMock()
+        response.status = 200
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        response.read.return_value = b'[{"occupation":"Data Analyst","category":"IT","vacancies":12,"province":"Negros Occidental","reporting_period":"2026-Q2"}]'
+        with patch.dict(os.environ, {"PESO_FEED_URL": "https://feed.example.test", "PESO_FEED_API_KEY": ""}):
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                main.sync_labor_feed("peso", self.user, self.db)
+            result = main.operations(self.user, self.db)
+        peso = next(row for row in result["integrations"] if row["name"] == "PESO Employment Registry")
+        self.assertTrue(peso["lastSyncedAt"])
+        self.assertEqual(peso["lastSyncRecords"], "1")
+        self.assertTrue(peso["status"].startswith("Last successful sync:"))
 
     def test_pilot_user_roles_are_scoped_to_their_workflows(self):
         institution_user = {"id": "chmsu-user", "role": "institution", "institution_id": "chmsu"}
@@ -415,6 +548,119 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(response["user"]["email"], "chmsu.registrar@example.test")
         self.assertEqual(response["user"]["role"], "institution")
+
+    def test_account_email_change_requires_password_updates_login_identifier_and_audits(self):
+        body = AccountEmailUpdate(email="Janrey.Baldonado@chmsu.edu.ph", current_password="admin123")
+        result = main.change_email(body, self.user, self.db)
+
+        account = self.db.query(User).filter_by(id="u-1").one()
+        self.assertEqual(result["email"], "janrey.baldonado@chmsu.edu.ph")
+        self.assertEqual(account.email, result["email"])
+        self.assertEqual(account.username, result["email"])
+        self.assertEqual(
+            main.login(LoginRequest(email="JANREY.BALDONADO@CHMSU.EDU.PH", password="admin123"), self.db)["user"]["email"],
+            result["email"],
+        )
+        self.assertEqual(self.db.query(main.Audit).filter_by(action="Changed account email").count(), 1)
+
+    def test_account_email_change_rejects_wrong_password_and_duplicate_email(self):
+        with self.assertRaises(HTTPException) as password_error:
+            main.change_email(
+                AccountEmailUpdate(email="new.admin@example.test", current_password="incorrect-password"),
+                self.user,
+                self.db,
+            )
+        self.assertEqual(password_error.exception.status_code, 401)
+
+        with self.assertRaises(HTTPException) as duplicate_error:
+            main.change_email(
+                AccountEmailUpdate(email="chmsu.registrar@example.test", current_password="admin123"),
+                self.user,
+                self.db,
+            )
+        self.assertEqual(duplicate_error.exception.status_code, 409)
+
+    def test_password_reset_request_sends_one_time_expiring_link_without_disclosing_account(self):
+        with patch.dict(os.environ, {
+            "SMTP_HOST": "smtp.example.test",
+            "SMTP_FROM": "noreply@example.test",
+            "FRONTEND_ORIGINS": "https://nir-gsds-web.onrender.com",
+        }), patch("app.main.send_account_email", return_value=True) as send_email:
+            response = main.request_password_reset(
+                PasswordResetRequest(email="NIR.ADMIN@EXAMPLE.TEST"),
+                self.db,
+            )
+            self.assertIn("If an account matches", response["message"])
+            send_email.assert_called_once()
+            reset_link = send_email.call_args.args[2].splitlines()[3]
+            self.assertTrue(reset_link.startswith("https://nir-gsds-web.onrender.com/#reset="))
+            reset_token = reset_link.rsplit("=", 1)[1]
+
+        main.confirm_password_reset(
+            PasswordResetConfirm(token=reset_token, new_password="new-secure-password-2026"),
+            self.db,
+        )
+        account = self.db.query(User).filter_by(id="u-1").one()
+        self.assertTrue(main.verify_password("new-secure-password-2026", account.password_hash))
+        with self.assertRaises(HTTPException) as reused_token:
+            main.confirm_password_reset(
+                PasswordResetConfirm(token=reset_token, new_password="another-secure-password-2026"),
+                self.db,
+            )
+        self.assertEqual(reused_token.exception.status_code, 400)
+
+    def test_password_reset_request_returns_generic_message_for_unknown_email(self):
+        with patch.dict(os.environ, {"SMTP_HOST": "smtp.example.test", "SMTP_FROM": "noreply@example.test"}), \
+                patch("app.main.send_account_email") as send_email:
+            response = main.request_password_reset(PasswordResetRequest(email="unknown@example.test"), self.db)
+        self.assertIn("If an account matches", response["message"])
+        send_email.assert_not_called()
+
+    def test_account_email_delivery_uses_configured_gmail_starttls_credentials(self):
+        smtp_client = MagicMock()
+        smtp_context = MagicMock()
+        smtp_context.__enter__.return_value = smtp_client
+        with patch.dict(os.environ, {
+            "SMTP_HOST": "smtp.gmail.com",
+            "SMTP_PORT": "587",
+            "SMTP_USERNAME": "Baldonado102003@gmail.com",
+            "SMTP_PASSWORD": "test-app-password",
+            "SMTP_FROM": "Baldonado102003@gmail.com",
+        }), patch("app.main.smtplib.SMTP", return_value=smtp_context) as smtp:
+            sent = main.send_account_email("recipient@example.test", "Test reset", "Reset message")
+
+        self.assertTrue(sent)
+        smtp.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
+        smtp_client.starttls.assert_called_once()
+        smtp_client.login.assert_called_once_with("Baldonado102003@gmail.com", "test-app-password")
+        delivered = smtp_client.send_message.call_args.args[0]
+        self.assertEqual(delivered["From"], "Baldonado102003@gmail.com")
+        self.assertEqual(delivered["To"], "recipient@example.test")
+
+    def test_account_email_delivery_uses_brevo_https_api_when_configured(self):
+        response = MagicMock()
+        response.status = 201
+        response_context = MagicMock()
+        response_context.__enter__.return_value = response
+        with patch.dict(os.environ, {
+            "BREVO_API_KEY": "test-brevo-api-key",
+            "BREVO_FROM": "Baldonado102003@gmail.com",
+            "SMTP_HOST": "",
+            "SMTP_USERNAME": "",
+            "SMTP_PASSWORD": "",
+        }), patch("app.main.urllib.request.urlopen", return_value=response_context) as urlopen:
+            sent = main.send_account_email("recipient@example.test", "Reset", "Use this reset link")
+
+        self.assertTrue(sent)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.brevo.com/v3/smtp/email")
+        self.assertEqual(request.get_method(), "POST")
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.assertEqual(headers["api-key"], "test-brevo-api-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["sender"]["email"], "Baldonado102003@gmail.com")
+        self.assertEqual(payload["to"], [{"email": "recipient@example.test"}])
+        self.assertEqual(payload["textContent"], "Use this reset link")
 
     def test_project_deliverables_are_seeded_idempotently_and_visible_to_project_roles(self):
         deliverables = main.list_project_deliverables(

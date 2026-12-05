@@ -2,6 +2,7 @@ import os
 
 from sqlalchemy.orm import Session
 
+from .analytics import DEFAULT_ANALYTICS_SETTINGS
 from .auth import hash_password
 from .models import Alert, Audit, Graduate, Institution, LaborSignal, Program, ProjectDeliverable, Student, SystemSetting, User
 
@@ -104,6 +105,10 @@ def seed_database(db: Session):
         }.items():
             if key not in existing_settings:
                 db.add(SystemSetting(key=key, value=value))
+        for key, value in DEFAULT_ANALYTICS_SETTINGS.items():
+            setting_key = f"analytics.{key}"
+            if setting_key not in existing_settings:
+                db.add(SystemSetting(key=setting_key, value=str(value)))
         db.commit()
         return
     initial_admin_password = os.getenv("INITIAL_ADMIN_PASSWORD")
@@ -169,6 +174,7 @@ def seed_database(db: Session):
         SystemSetting(key="compliance.data_privacy", value="Pending"),
         SystemSetting(key="compliance.consent_template", value="Prepared"),
         SystemSetting(key="compliance.retention_policy", value="Draft"),
+        *[SystemSetting(key=f"analytics.{key}", value=str(value)) for key, value in DEFAULT_ANALYTICS_SETTINGS.items()],
     ])
     ensure_project_deliverables(db)
     db.commit()

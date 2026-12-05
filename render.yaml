@@ -17,16 +17,10 @@ services:
         sync: false
       - key: PII_ENCRYPTION_KEY
         sync: false
-      - key: SMTP_HOST
+      - key: BREVO_API_KEY
         sync: false
-      - key: SMTP_PORT
-        value: "587"
-      - key: SMTP_USERNAME
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
-      - key: SMTP_FROM
-        sync: false
+      - key: BREVO_FROM
+        value: Janrey.baldonado@chmsu.edu.ph
       - key: SMS_API_URL
         sync: false
       - key: SMS_API_KEY

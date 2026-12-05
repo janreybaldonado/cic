@@ -1,7 +1,10 @@
 import csv
+import hashlib
 import io
+import logging
 import json
 import os
+from pathlib import Path
 import smtplib
 import ssl
 import uuid
@@ -15,17 +18,21 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from dotenv import load_dotenv
 from jose import JWTError, jwt
 from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .analytics import calculate_skill_zscores, normalize_skill_tags, recommend_capacity
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+from .analytics import DEFAULT_ANALYTICS_SETTINGS, aggregate_program_demand, calculate_skill_zscores, calculate_standard_deviation, calculate_z_score, current_labor_signals, normalize_skill_tags, recommend_capacity
 from .auth import SECRET_KEY, ALGORITHM, create_token, hash_password, verify_password
 from .db import Base, SessionLocal, engine, get_db
-from .models import Alert, Audit, CapacityPlan, Graduate, Institution, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, SystemSetting, User
+from .geography import canonical_nir_geography
+from .models import Alert, Audit, CapacityPlan, EmploymentIndicator, Graduate, Institution, Intervention, LaborSignal, NotificationDelivery, Program, ProjectDeliverable, Student, SystemSetting, User
 from .privacy import decrypt_contact, encrypt_contact
-from .schemas import AlertCreate, CapacityPlanApproval, CapacityPlanGenerate, GraduateCreate, InstitutionCreate, LaborSignalCreate, LoginRequest, PasswordChange, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
+from .schemas import AccountEmailUpdate, AlertCreate, AnalyticsSettingsUpdate, CapacityPlanApproval, CapacityPlanGenerate, EmploymentIndicatorCreate, GraduateCreate, InstitutionCreate, InterventionCreate, InterventionUpdate, LaborSignalCreate, LoginRequest, PasswordChange, PasswordResetConfirm, PasswordResetRequest, ProgramCreate, ProjectDeliverableCreate, ProjectDeliverableUpdate, SkillTagsUpdate, StudentCreate, UserCreate
 from .seed import seed_database
 
 if engine.dialect.name == "sqlite":
@@ -34,6 +41,7 @@ with SessionLocal() as db:
     seed_database(db)
 
 app = FastAPI(title="NIR Graduate Supply and Demand API", version="1.0.0")
+logger = logging.getLogger(__name__)
 allowed_origins = []
 for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(","):
     origin = origin.strip()
@@ -100,6 +108,29 @@ def audit(db: Session, user: dict, action: str, details: str):
     db.commit()
 
 
+def get_analytics_settings(db: Session) -> dict:
+    rows = db.query(SystemSetting).filter(SystemSetting.key.like("analytics.%")).all()
+    stored = {row.key.removeprefix("analytics."): row.value for row in rows}
+    settings = dict(DEFAULT_ANALYTICS_SETTINGS)
+    for key, default in settings.items():
+        raw = stored.get(key)
+        if raw is None:
+            continue
+        try:
+            settings[key] = raw if isinstance(default, str) else float(raw)
+        except (TypeError, ValueError):
+            continue
+    return settings
+
+
+def is_secure_feed_endpoint(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        return parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None and parsed.password is None
+    except ValueError:
+        return False
+
+
 def assess_student_risk(db: Session, student: Student) -> bool:
     issues = []
     if student.attendance < 75:
@@ -148,7 +179,7 @@ def deliver_notification(db: Session, alert: Alert, student: Student) -> list[di
     message = f"Your institution has flagged a student-support concern: {alert.message} Contact your registrar or adviser for assistance."
     deliveries = []
     channels = (
-        ("email", student.contact_email_enc, os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM")),
+        ("email", student.contact_email_enc, (os.getenv("BREVO_API_KEY") and os.getenv("BREVO_FROM")) or (os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM"))),
         ("sms", student.contact_phone_enc, os.getenv("SMS_API_URL") and os.getenv("SMS_API_KEY")),
     )
     for channel, encrypted_contact, configured in channels:
@@ -182,25 +213,8 @@ def deliver_notification(db: Session, alert: Alert, student: Student) -> list[di
         try:
             recipient = decrypt_contact(encrypted_contact)
             if channel == "email":
-                host = os.getenv("SMTP_HOST", "")
-                port = int(os.getenv("SMTP_PORT", "587"))
-                sender = os.getenv("SMTP_FROM", "")
-                mail = EmailMessage()
-                mail["Subject"] = "Student support alert"
-                mail["From"] = sender
-                mail["To"] = recipient
-                mail.set_content(message)
-                if port == 465:
-                    with smtplib.SMTP_SSL(host, port, timeout=15, context=ssl.create_default_context()) as client:
-                        if os.getenv("SMTP_USERNAME"):
-                            client.login(os.getenv("SMTP_USERNAME", ""), os.getenv("SMTP_PASSWORD", ""))
-                        client.send_message(mail)
-                else:
-                    with smtplib.SMTP(host, port, timeout=15) as client:
-                        client.starttls(context=ssl.create_default_context())
-                        if os.getenv("SMTP_USERNAME"):
-                            client.login(os.getenv("SMTP_USERNAME", ""), os.getenv("SMTP_PASSWORD", ""))
-                        client.send_message(mail)
+                if not send_account_email(recipient, "Student support alert", message):
+                    raise RuntimeError("Email provider delivery failed")
             else:
                 sms_url = os.getenv("SMS_API_URL", "")
                 if urlparse(sms_url).scheme != "https":
@@ -220,7 +234,7 @@ def deliver_notification(db: Session, alert: Alert, student: Student) -> list[di
                         raise urllib.error.HTTPError(sms_url, response.status, "SMS provider rejected request", response.headers, None)
             delivery.status = "Sent"
             delivery.result = "Provider accepted delivery"
-        except (OSError, ValueError, smtplib.SMTPException, urllib.error.URLError) as exc:
+        except (OSError, ValueError, RuntimeError, smtplib.SMTPException, urllib.error.URLError) as exc:
             delivery.status = "Failed"
             delivery.result = type(exc).__name__
         delivery.attempt_count += 1
@@ -277,6 +291,123 @@ def change_password(body: PasswordChange, user: dict = Depends(current_user), db
     return {"success": True}
 
 
+@app.put("/api/auth/email")
+def change_email(body: AccountEmailUpdate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    row = db.query(User).filter(User.id == user["id"]).first()
+    if not row or not verify_password(body.current_password, row.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+    existing = db.query(User).filter(User.email == body.email, User.id != row.id).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Email already has an account")
+    previous_email = row.email
+    row.email = body.email
+    row.username = body.email
+    db.commit()
+    audit(db, user, "Changed account email", f"{previous_email} -> {row.email}")
+    return {"email": row.email}
+
+
+def send_account_email(recipient: str, subject: str, content: str):
+    brevo_api_key = os.getenv("BREVO_API_KEY", "")
+    brevo_sender = os.getenv("BREVO_FROM", "")
+    if brevo_api_key and brevo_sender:
+        request = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=json.dumps({
+                "sender": {"name": "NIR Graduate Supply and Demand", "email": brevo_sender},
+                "to": [{"email": recipient}],
+                "subject": subject,
+                "textContent": content,
+            }).encode("utf-8"),
+            headers={
+                "accept": "application/json",
+                "api-key": brevo_api_key,
+                "content-type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                if 200 <= response.status < 300:
+                    return True
+                logger.warning("Brevo email API returned HTTP %s", response.status)
+                return False
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            logger.warning("Brevo email delivery failed (%s)", type(exc).__name__)
+            return False
+
+    host = os.getenv("SMTP_HOST", "")
+    sender = os.getenv("SMTP_FROM", "")
+    username = os.getenv("SMTP_USERNAME", "")
+    password = os.getenv("SMTP_PASSWORD", "")
+    if not host or not sender or not username or not password:
+        logger.warning("Account email was not sent because SMTP settings are incomplete")
+        return False
+    port = int(os.getenv("SMTP_PORT", "587"))
+    mail = EmailMessage()
+    mail["Subject"] = subject
+    mail["From"] = sender
+    mail["To"] = recipient
+    mail.set_content(content)
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=ssl.create_default_context()) as client:
+                if os.getenv("SMTP_USERNAME"):
+                    client.login(username, password)
+                client.send_message(mail)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as client:
+                client.starttls(context=ssl.create_default_context())
+                if os.getenv("SMTP_USERNAME"):
+                    client.login(username, password)
+                client.send_message(mail)
+        return True
+    except (OSError, ValueError, smtplib.SMTPException) as exc:
+        logger.warning("Account email delivery failed (%s)", type(exc).__name__)
+        return False
+
+
+@app.post("/api/auth/password-reset/request")
+def request_password_reset(body: PasswordResetRequest, db: Session = Depends(get_db)):
+    account = db.query(User).filter(User.email == body.email).first()
+    brevo_configured = os.getenv("BREVO_API_KEY") and os.getenv("BREVO_FROM")
+    smtp_configured = all(os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "SMTP_USERNAME", "SMTP_PASSWORD"))
+    if account and (brevo_configured or smtp_configured):
+        token = jwt.encode({
+            "sub": account.id,
+            "purpose": "password-reset",
+            "password_version": hashlib.sha256(account.password_hash.encode("utf-8")).hexdigest(),
+            "exp": datetime.now(timezone.utc).timestamp() + 1800,
+        }, SECRET_KEY, algorithm=ALGORITHM)
+        frontend_origin = next((origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGINS", "").split(",") if origin.strip()), "")
+        if frontend_origin:
+            reset_link = f"{frontend_origin}/#reset={token}"
+            send_account_email(
+                account.email,
+                "Reset your NIR GSDS password",
+                f"A password reset was requested for your NIR Graduate Supply and Demand account.\n\nUse this one-time link within 30 minutes to choose a new password:\n{reset_link}\n\nIf you did not request this, you can ignore this email.",
+            )
+    return {"message": "If an account matches that email and email delivery is configured, a password reset link will be sent."}
+
+
+@app.post("/api/auth/password-reset/confirm")
+def confirm_password_reset(body: PasswordResetConfirm, db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(body.token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError as exc:
+        raise HTTPException(status_code=400, detail="Reset link is invalid or expired") from exc
+    if payload.get("purpose") != "password-reset" or not isinstance(payload.get("sub"), str):
+        raise HTTPException(status_code=400, detail="Reset link is invalid or expired")
+    account = db.query(User).filter(User.id == payload["sub"]).first()
+    password_version = hashlib.sha256(account.password_hash.encode("utf-8")).hexdigest() if account else None
+    if not account or payload.get("password_version") != password_version:
+        raise HTTPException(status_code=400, detail="Reset link is invalid or expired")
+    account.password_hash = hash_password(body.new_password)
+    db.commit()
+    audit(db, {"id": account.id, "role": account.role}, "Reset account password", "Password reset link used")
+    return {"success": True}
+
+
 @app.delete("/api/users/{user_id}", status_code=204)
 def delete_user(user_id: str, user: dict = Depends(current_user), db: Session = Depends(get_db)):
     require_roles(user, {"admin"})
@@ -309,25 +440,39 @@ def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db))
     # Use every configured NIR program even for institution-scoped logins.
     regional_programs = db.query(Program).all()
     regional_signals = db.query(LaborSignal).all()
-    demand_values = [program.demand for program in regional_programs]
+    active_vacancy_signals = current_labor_signals(regional_signals)
+    program_demand = aggregate_program_demand(regional_programs, regional_signals)
+    settings = get_analytics_settings(db)
+    demand_values = [program_demand[program.id]["demand"] for program in regional_programs]
     demand_mean = sum(demand_values) / len(demand_values) if demand_values else 0
-    demand_sd = (sum((value - demand_mean) ** 2 for value in demand_values) / len(demand_values)) ** 0.5 if demand_values else 0
-    skill_analytics = calculate_skill_zscores(regional_programs, regional_signals)
+    demand_sd = calculate_standard_deviation(demand_values, settings["demand_z_score_method"])
+    skill_analytics = calculate_skill_zscores(regional_programs, active_vacancy_signals, settings["skill_z_score_method"])
+    dated_vacancy_signals = [
+        signal for signal in regional_signals
+        if signal.reporting_period.strip().casefold() not in {"", "unspecified", "demo data"}
+    ]
+    out_of_region_vacancies = [
+        signal for signal in dated_vacancy_signals
+        if canonical_nir_geography(signal.province) is None
+    ]
     recommendations = []
     for program in programs:
-        zscore = (program.demand - demand_mean) / demand_sd if demand_sd else 0
+        demand_data = program_demand[program.id]
+        demand = demand_data["demand"]
+        zscore = calculate_z_score(demand, demand_mean, demand_sd)
         placement = program.employed / program.graduates if program.graduates else 0
-        ratio = program.graduates / program.demand if program.demand else 1
-        recommended = recommend_capacity(program.base_capacity, zscore, placement)
-        status_text = "Reduce intake" if ratio > 1.25 else "Increase intake" if ratio < 0.85 else "Maintain"
+        ratio = program.graduates / demand if demand else None
+        recommended = recommend_capacity(program.base_capacity, zscore, placement, settings)
+        status_text = "Reduce intake" if (ratio is None and program.graduates > 0) or (ratio is not None and ratio > settings["reduce_intake_ratio"]) else "Increase intake" if ratio is not None and ratio < settings["increase_intake_ratio"] else "Maintain"
         recommendations.append({
             "id": program.id, "institutionId": program.institution_id, "name": program.name,
             "category": program.category, "graduates": program.graduates, "employed": program.employed,
             "underemployed": program.underemployed, "enrollment": program.enrollment,
-            "baseCapacity": program.base_capacity, "demand": program.demand,
+            "baseCapacity": program.base_capacity, "demand": demand,
+            "demandSource": demand_data["demandSource"], "demandReportingPeriod": demand_data["reportingPeriod"],
             "regionalDemandMean": round(demand_mean, 2),
             "regionalDemandStdDev": round(demand_sd, 2),
-            "placementRate": round(placement * 100, 1), "supplyDemandRatio": round(ratio, 2),
+            "placementRate": round(placement * 100, 1), "supplyDemandRatio": round(ratio, 2) if ratio is not None else None,
             "demandZ": round(zscore, 2), "recommendedCapacity": recommended, "status": status_text,
             "skillTags": normalize_skill_tags(program.skill_tags),
             "skillDemandZ": skill_analytics["programScores"][program.id]["skillDemandZ"],
@@ -337,15 +482,28 @@ def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db))
     return {
         "region": "Negros Island Region",
         "zScoreAnalytics": {
-            "formula": "z = (x - μ) / σ",
-            "metric": "Program labor demand / vacancies",
+            "formula": "z = (x - Î¼) / Ïƒ",
+            "metric": "Category vacancies in latest available reporting period; manual program demand when no category signal exists",
             "comparisonGroup": "All configured NIR degree programs",
             "populationSize": len(demand_values),
             "mean": round(demand_mean, 2),
             "standardDeviation": round(demand_sd, 2),
-            "method": "Population standard deviation",
+            "method": f"{settings['demand_z_score_method'].title()} standard deviation",
+            "settings": settings,
         },
         "skillZScoreAnalytics": {key: value for key, value in skill_analytics.items() if key != "programScores"},
+        "vacancyDataQuality": {
+            "activeRecordCount": len(active_vacancy_signals),
+            "datedRecordCount": len(dated_vacancy_signals),
+            "outOfRegionRecordCount": len(out_of_region_vacancies),
+            "geographies": sorted({canonical_nir_geography(signal.province) for signal in active_vacancy_signals}),
+            "categories": sorted({signal.category for signal in active_vacancy_signals}),
+            "sources": sorted({signal.source for signal in active_vacancy_signals}),
+            "reportingPeriods": sorted({signal.reporting_period for signal in active_vacancy_signals}),
+            "skillTaggedRecordCount": sum(bool(normalize_skill_tags(signal.skill_tags)) for signal in active_vacancy_signals),
+            "note": "Only dated records with a recognized NIR geography enter vacancy analytics. Coverage counts do not establish source authorization or regional representativeness.",
+        },
+        "analyticsSettings": settings,
         "institutions": [{"id": item.id, "name": item.name, "province": item.province, "shortName": item.short_name, "campuses": item.campuses.split("|") if item.campuses else []} for item in institutions],
         "graduates": [{"id": item.id, "name": item.name, "institutionId": item.institution_id, "programId": item.program_id, "graduationYear": item.graduation_year, "employed": item.employed, "matched": item.employed and item.matched, "occupation": item.occupation, "skillTags": normalize_skill_tags(item.skill_tags)} for item in graduates],
         "metrics": {
@@ -495,7 +653,7 @@ def tracer_matches(user: dict = Depends(current_user), db: Session = Depends(get
     require_roles(user, {"admin", "analyst", "institution"})
     institution_ids = scoped_institution_ids(db, user)
     graduates = db.query(Graduate).filter(Graduate.institution_id.in_(institution_ids)).all()
-    signals = db.query(LaborSignal).all()
+    signals = current_labor_signals(db.query(LaborSignal).all())
     programs = {row.id: row for row in db.query(Program).all()}
     matches = []
     for graduate in graduates:
@@ -598,25 +756,57 @@ def delete_program(program_id: str, user: dict = Depends(current_user), db: Sess
 
 def capacity_recommendations(db: Session) -> dict[str, tuple[int, str]]:
     programs = db.query(Program).all()
-    demand_values = [program.demand for program in programs]
+    settings = get_analytics_settings(db)
+    demand_by_program = aggregate_program_demand(programs, db.query(LaborSignal).all())
+    demand_values = [demand_by_program[program.id]["demand"] for program in programs]
     demand_mean = sum(demand_values) / len(demand_values) if demand_values else 0
-    demand_sd = (sum((value - demand_mean) ** 2 for value in demand_values) / len(demand_values)) ** 0.5 if demand_values else 0
+    demand_sd = calculate_standard_deviation(demand_values, settings["demand_z_score_method"])
     plans = {}
     for program in programs:
-        zscore = (program.demand - demand_mean) / demand_sd if demand_sd else 0
+        demand_data = demand_by_program[program.id]
+        demand = demand_data["demand"]
+        zscore = calculate_z_score(demand, demand_mean, demand_sd)
         placement = program.employed / program.graduates if program.graduates else 0
-        recommended = recommend_capacity(program.base_capacity, zscore, placement)
-        ratio = program.graduates / program.demand if program.demand else 1
-        action = "Reduce intake" if ratio > 1.25 else "Increase intake" if ratio < 0.85 else "Maintain"
+        recommended = recommend_capacity(program.base_capacity, zscore, placement, settings)
+        ratio = program.graduates / demand if demand else None
+        action = "Reduce intake" if (ratio is None and program.graduates > 0) or (ratio is not None and ratio > settings["reduce_intake_ratio"]) else "Increase intake" if ratio is not None and ratio < settings["increase_intake_ratio"] else "Maintain"
+        ratio_label = f"{ratio:.2f}" if ratio is not None else "undefined (zero demand)"
         rationale = (
-            f"Regional demand Z-score {zscore:.2f}; graduate employment rate "
-            f"{placement * 100:.1f}%; supply-to-demand ratio {ratio:.2f}. "
-            "Provisional rule: base capacity × (1 + clamp(0.08 × demand Z, -0.15, 0.25)) "
-            "× (0.85 + 0.15 × clamp(placement rate, 0.5, 1.0)); rounded to an integer. "
-            "Validate this policy with CHED/NIR stakeholders before adoption."
+            f"Demand input {demand} ({demand_data['demandSource']}; "
+            f"reporting period {demand_data['reportingPeriod'] or 'not applicable'}); "
+            f"regional demand Z-score {zscore:.2f} using {settings['demand_z_score_method']} standard deviation; "
+            f"graduate employment rate {placement * 100:.1f}%; supply-to-demand ratio {ratio_label}. "
+            f"Capacity = base × (1 + clamp({settings['capacity_demand_weight']} × demand Z, "
+            f"{settings['capacity_min_adjustment']}, {settings['capacity_max_adjustment']})) "
+            f"× (1 - {settings['placement_weight']} + {settings['placement_weight']} × "
+            f"clamp(placement rate, {settings['placement_rate_floor']}, {settings['placement_rate_ceiling']})); rounded to an integer. "
+            f"Intake action thresholds: increase below {settings['increase_intake_ratio']}; "
+            f"reduce above {settings['reduce_intake_ratio']}. Validate policy with CHED/NIR stakeholders before adoption."
         )
         plans[program.id] = (recommended, rationale)
     return plans
+
+
+@app.get("/api/analytics/settings")
+def read_analytics_settings(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    return get_analytics_settings(db)
+
+
+@app.patch("/api/analytics/settings")
+def update_analytics_settings(body: AnalyticsSettingsUpdate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin"})
+    settings = body.model_dump()
+    for key, value in settings.items():
+        db_key = f"analytics.{key}"
+        row = db.query(SystemSetting).filter(SystemSetting.key == db_key).first()
+        if row:
+            row.value = str(value)
+        else:
+            db.add(SystemSetting(key=db_key, value=str(value)))
+    db.commit()
+    audit(db, user, "Updated analytics policy settings", json.dumps(settings, sort_keys=True))
+    return settings
 
 
 @app.get("/api/capacity/plans")
@@ -749,6 +939,13 @@ def add_labor_signal(body: LaborSignalCreate, user: dict = Depends(current_user)
     return {"id": row.id, "occupation": row.occupation, "category": row.category, "vacancies": row.vacancies, "monthlyGrowth": row.monthly_growth, "province": row.province, "source": row.source, "reportingPeriod": row.reporting_period, "sourceUrl": row.source_url, "sourceType": row.source_type, "skillTags": normalize_skill_tags(row.skill_tags)}
 
 
+@app.get("/api/employment-indicators")
+def list_employment_indicators(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "analyst", "institution"})
+    rows = db.query(EmploymentIndicator).order_by(EmploymentIndicator.year.desc(), EmploymentIndicator.geography, EmploymentIndicator.occupation_group).all()
+    return [{"id": row.id, "geography": row.geography, "occupationGroup": row.occupation_group, "year": row.year, "employedPersons": row.employed_persons, "source": row.source, "sourceUrl": row.source_url, "unit": row.unit} for row in rows]
+
+
 @app.post("/api/alerts/run")
 def run_retention_scan(user: dict = Depends(current_user), db: Session = Depends(get_db)):
     require_roles(user, {"admin", "institution"})
@@ -785,6 +982,87 @@ def add_alert(body: AlertCreate, user: dict = Depends(current_user), db: Session
     audit(db, user, "Created retention alert", body.student_id)
     notifications = deliver_notification(db, row, student)
     return {"id": row.id, "studentId": row.student_id, "severity": row.severity, "message": row.message, "resolved": row.resolved, "notifications": notifications}
+
+
+@app.get("/api/interventions")
+def list_interventions(user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    institution_ids = scoped_institution_ids(db, user)
+    rows = (
+        db.query(Intervention, Student, User)
+        .join(Student, Intervention.student_id == Student.id)
+        .outerjoin(User, Intervention.created_by == User.id)
+        .filter(Student.institution_id.in_(institution_ids))
+        .order_by(Intervention.created_at.desc())
+        .all()
+    )
+    return [{
+        "id": intervention.id,
+        "studentId": student.id,
+        "studentName": student.name,
+        "institutionId": student.institution_id,
+        "alertId": intervention.alert_id,
+        "type": intervention.intervention_type,
+        "notes": intervention.notes,
+        "status": intervention.status,
+        "followUpDate": intervention.follow_up_date.isoformat() if intervention.follow_up_date else None,
+        "createdAt": (intervention.created_at.replace(tzinfo=timezone.utc) if intervention.created_at.tzinfo is None else intervention.created_at).isoformat(),
+        "createdBy": actor.name if actor else "Former user",
+    } for intervention, student, actor in rows]
+
+
+@app.post("/api/interventions", status_code=201)
+def create_intervention(body: InterventionCreate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    student = db.query(Student).filter(Student.id == body.student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    ensure_user_can_edit_institution(user, student.institution_id)
+    if body.alert_id:
+        alert = db.query(Alert).filter(Alert.id == body.alert_id, Alert.student_id == student.id).first()
+        if not alert:
+            raise HTTPException(status_code=422, detail="Alert must belong to the selected student")
+    else:
+        open_alerts = db.query(Alert).filter(Alert.student_id == student.id, Alert.resolved.is_(False)).all()
+        if len(open_alerts) == 1:
+            body.alert_id = open_alerts[0].id
+    row = Intervention(
+        id=f"intervention-{uuid.uuid4().hex}",
+        student_id=student.id,
+        alert_id=body.alert_id,
+        intervention_type=body.intervention_type,
+        notes=body.notes,
+        status=body.status,
+        follow_up_date=body.follow_up_date,
+        created_by=user["id"],
+    )
+    db.add(row)
+    db.commit()
+    audit(db, user, "Recorded student intervention", f"{student.id}: {body.intervention_type} ({body.status})")
+    db.refresh(row)
+    return {"id": row.id, "studentId": student.id, "type": row.intervention_type, "status": row.status}
+
+
+@app.patch("/api/interventions/{intervention_id}")
+def update_intervention(intervention_id: str, body: InterventionUpdate, user: dict = Depends(current_user), db: Session = Depends(get_db)):
+    require_roles(user, {"admin", "institution"})
+    row = db.query(Intervention).filter(Intervention.id == intervention_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Intervention not found")
+    student = db.query(Student).filter(Student.id == row.student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Intervention student not found")
+    ensure_user_can_edit_institution(user, student.institution_id)
+    updates = body.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=422, detail="Provide at least one intervention field to update")
+    for field, value in updates.items():
+        if value is None and field != "follow_up_date":
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+        setattr(row, field, value)
+    db.commit()
+    audit(db, user, "Updated student intervention", f"{student.id}: {row.intervention_type} ({row.status})")
+    return {"id": row.id, "status": row.status, "followUpDate": row.follow_up_date.isoformat() if row.follow_up_date else None}
 
 
 @app.patch("/api/programs/{program_id}/skills")
@@ -876,19 +1154,49 @@ def operations(user: dict = Depends(current_user), db: Session = Depends(get_db)
         ("PhilJobNet Vacancies", "PHILJOBNET_FEED_URL", "PHILJOBNET_FEED_API_KEY"),
         ("Industry Vacancy Registry", "INDUSTRY_FEED_URL", "INDUSTRY_FEED_API_KEY"),
     ]
-    integrations = [
-        {
+    saved_sync_settings = {
+        row.key.removeprefix("integration."): row.value
+        for row in db.query(SystemSetting).filter(SystemSetting.key.like("integration.%")).all()
+    }
+    integrations = []
+    for name, url_key, key_key in configured_integrations:
+        provider = url_key.removesuffix("_FEED_URL").casefold()
+        secure_endpoint = is_secure_feed_endpoint(os.getenv(url_key, ""))
+        last_sync = saved_sync_settings.get(f"{provider}.last_success_at")
+        integrations.append({
             "name": name,
-            "status": "Ready to sync" if os.getenv(url_key) else "Awaiting authorized feed URL",
+            "status": f"Last successful sync: {last_sync}" if last_sync else "Endpoint configured; sync test required" if secure_endpoint else "Missing authorized HTTPS endpoint",
             "mode": "Authenticated JSON API",
-            "configured": bool(os.getenv(url_key)),
-        }
-        for name, url_key, _ in configured_integrations
-    ]
-    integrations.append({"name": "HEI Registrar Records", "status": "Database records active", "mode": "API / CSV import", "configured": True})
+            "configured": secure_endpoint,
+            "credentialConfigured": bool(os.getenv(key_key)),
+            "lastSyncedAt": last_sync,
+            "lastSyncRecords": saved_sync_settings.get(f"{provider}.last_record_count"),
+        })
+    regional_programs = db.query(Program).filter(Program.institution_id.in_(ids)).all()
+    labor_signals = db.query(LaborSignal).all()
+    programs_with_skills = sum(bool(normalize_skill_tags(program.skill_tags)) for program in regional_programs)
+    dated_labor_signals = sum(
+        signal.reporting_period.strip().casefold() not in {"", "unspecified", "demo data"}
+        for signal in labor_signals
+    )
+    demo_labor_signals = sum(signal.source_type == "demo" for signal in labor_signals)
+    institutions_with_programs = {
+        program.institution_id for program in regional_programs
+    }
+    integrations.append({"name": "HEI Registrar Records", "status": "Database records active", "mode": "API / CSV import", "configured": True, "credentialConfigured": None, "lastSyncedAt": None, "lastSyncRecords": None})
     return {
         "institutions": [{"id": row.id, "name": row.name, "province": row.province, "shortName": row.short_name, "campuses": row.campuses.split("|") if row.campuses else []} for row in institutions],
         "integrations": integrations,
+        "dataReadiness": {
+            "institutionCount": len(institutions),
+            "institutionsWithPrograms": len(institutions_with_programs),
+            "programCount": len(regional_programs),
+            "programsWithSkillTags": programs_with_skills,
+            "laborSignalCount": len(labor_signals),
+            "datedLaborSignalCount": dated_labor_signals,
+            "demoLaborSignalCount": demo_labor_signals,
+            "note": "Counts describe records currently loaded; they do not confirm regional completeness, source authorization, or data quality.",
+        },
         "compliance": {
             setting.key.removeprefix("compliance.").replace("_", " ").title(): setting.value
             for setting in db.query(SystemSetting).filter(SystemSetting.key.like("compliance.%")).all()
@@ -1015,6 +1323,8 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
     feed_url = os.getenv(url_key)
     if not feed_url:
         raise HTTPException(status_code=409, detail=f"{source_name} feed URL is not configured; obtain authorization and set {url_key}")
+    if not is_secure_feed_endpoint(feed_url):
+        raise HTTPException(status_code=409, detail=f"{source_name} feed must use an HTTPS URL with a valid host")
     request = urllib.request.Request(feed_url, headers={"Accept": "application/json"})
     api_key = os.getenv(key_key)
     if api_key:
@@ -1046,6 +1356,9 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
             tags = item.get("skill_tags", item.get("skills", ""))
             if isinstance(tags, list):
                 tags = ", ".join(str(tag) for tag in tags)
+            reporting_period = item.get("reporting_period", item.get("reportingPeriod", ""))
+            if not isinstance(reporting_period, str) or reporting_period.strip().casefold() in {"", "unspecified", "demo data"}:
+                raise HTTPException(status_code=422, detail=f"Feed record {index + 1} must include a dated reporting_period")
             validated = LaborSignalCreate.model_validate({
                 "occupation": item["occupation"],
                 "category": item["category"],
@@ -1053,7 +1366,7 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
                 "monthly_growth": item.get("monthly_growth", item.get("monthlyGrowth", 0)),
                 "province": item["province"],
                 "source": item.get("source") or source_name,
-                "reporting_period": item.get("reporting_period", item.get("reportingPeriod", "Unspecified")),
+                "reporting_period": reporting_period,
                 "source_url": item.get("source_url", item.get("sourceUrl", "")),
                 "skill_tags": tags,
             })
@@ -1084,9 +1397,20 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
             updated += 1
         else:
             db.add(LaborSignal(**item.model_dump(), source_type="feed"))
+    inserted = len(normalized) - updated
+    sync_at = datetime.now(timezone.utc).isoformat()
+    for key, value in {
+        f"integration.{provider.lower()}.last_success_at": sync_at,
+        f"integration.{provider.lower()}.last_record_count": str(len(normalized)),
+    }.items():
+        setting = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+        if setting:
+            setting.value = value
+        else:
+            db.add(SystemSetting(key=key, value=value))
     db.commit()
     audit(db, user, "Synchronized labor feed", f"{source_name}: {len(normalized)} records, {updated} updated")
-    return {"provider": source_name, "imported": len(normalized) - updated, "updated": updated}
+    return {"provider": source_name, "imported": inserted, "updated": updated, "syncedAt": sync_at}
 
 
 def import_labor_signals_csv(content: str, user: dict, db: Session):
@@ -1182,19 +1506,87 @@ def import_labor_signals_csv(content: str, user: dict, db: Session):
     return {"imported": inserted, "updated": updated, "removed": removed, "total": len(normalized)}
 
 
+def import_employment_indicators_csv(content: str, user: dict, db: Session):
+    if len(content.encode("utf-8")) > 5_000_000:
+        raise HTTPException(status_code=413, detail="CSV import is limited to 5 MB")
+    reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff"), newline=""))
+    headers = [header.strip().casefold() if isinstance(header, str) else "" for header in (reader.fieldnames or [])]
+    required = {"geography", "occupation_group", "year", "value", "unit", "source", "source_url"}
+    if not headers or any(not header for header in headers) or len(headers) != len(set(headers)):
+        raise HTTPException(status_code=422, detail="CSV must have a header row with unique, nonblank column names")
+    missing = required - set(headers)
+    extra = set(headers) - required
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"missing columns: {', '.join(sorted(missing))}")
+        if extra:
+            details.append(f"unsupported columns: {', '.join(sorted(extra))}")
+        raise HTTPException(status_code=422, detail="Employment-indicator CSV " + "; ".join(details))
+    reader.fieldnames = headers
+    rows = list(reader)
+    if not rows:
+        raise HTTPException(status_code=422, detail="CSV has no data rows")
+    normalized = []
+    seen = set()
+    for line, raw in enumerate(rows, start=2):
+        if None in raw:
+            raise HTTPException(status_code=422, detail=f"CSV row {line} has more values than the header")
+        try:
+            item = EmploymentIndicatorCreate.model_validate(raw)
+        except ValidationError as exc:
+            errors = ", ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" for err in exc.errors())
+            raise HTTPException(status_code=422, detail=f"Employment-indicator CSV row {line} is invalid: {errors}") from exc
+        key = (item.source.casefold(), item.geography.casefold(), item.occupation_group.casefold(), item.year)
+        if key in seen:
+            raise HTTPException(status_code=422, detail=f"CSV contains a duplicate geography/occupation/year observation at row {line}")
+        seen.add(key)
+        normalized.append(item)
+    sources = {item.source.casefold() for item in normalized}
+    if len(sources) != 1:
+        raise HTTPException(status_code=422, detail="Each import must contain observations from exactly one source")
+    inserted = updated = 0
+    for item in normalized:
+        values = item.model_dump()
+        value = values.pop("value")
+        unit = values.pop("unit")
+        values["employed_persons"] = value * 1000 if unit == "thousands" else value
+        values["unit"] = "persons"
+        existing = db.query(EmploymentIndicator).filter(
+            func.lower(EmploymentIndicator.source) == item.source.casefold(),
+            func.lower(EmploymentIndicator.geography) == item.geography.casefold(),
+            func.lower(EmploymentIndicator.occupation_group) == item.occupation_group.casefold(),
+            EmploymentIndicator.year == item.year,
+        ).first()
+        if existing:
+            for field, field_value in values.items():
+                setattr(existing, field, field_value)
+            updated += 1
+        else:
+            db.add(EmploymentIndicator(**values))
+            inserted += 1
+    db.commit()
+    audit(db, user, "Imported PSA employment indicators", f"{inserted} inserted, {updated} updated; separate from vacancy signals")
+    return {"imported": inserted, "updated": updated, "total": len(normalized), "unit": "persons", "usedForVacancyZScores": False}
+
+
 @app.post("/api/import/{kind}")
 def import_csv(kind: str, payload: dict, user: dict = Depends(current_user), db: Session = Depends(get_db)):
     if kind == "labor-signals":
         require_roles(user, {"admin", "analyst"})
+    elif kind == "employment-indicators":
+        require_roles(user, {"admin", "analyst"})
     elif kind in {"students", "graduates"}:
         require_roles(user, {"admin", "institution"})
     else:
-        raise HTTPException(status_code=404, detail="Import type must be students, graduates, or labor-signals")
+        raise HTTPException(status_code=404, detail="Import type must be students, graduates, labor-signals, or employment-indicators")
     content = payload.get("csv")
     if not isinstance(content, str) or not content.strip():
         raise HTTPException(status_code=422, detail="Provide CSV text in the csv field")
     if kind == "labor-signals":
         return import_labor_signals_csv(content, user, db)
+    if kind == "employment-indicators":
+        return import_employment_indicators_csv(content, user, db)
     if len(content.encode("utf-8")) > 5_000_000:
         raise HTTPException(status_code=413, detail="CSV import is limited to 5 MB")
     try:
@@ -1258,6 +1650,8 @@ def summary_report(user: dict = Depends(current_user), db: Session = Depends(get
     programs = db.query(Program).filter(Program.institution_id.in_(ids)).all()
     graduates = db.query(Graduate).filter(Graduate.institution_id.in_(ids)).all()
     open_alerts = db.query(func.count(Alert.id)).join(Student, Alert.student_id == Student.id).filter(Student.institution_id.in_(ids), Alert.resolved.is_(False)).scalar() or 0
+    intervention_count = db.query(func.count(Intervention.id)).join(Student, Intervention.student_id == Student.id).filter(Student.institution_id.in_(ids)).scalar() or 0
+    completed_interventions = db.query(func.count(Intervention.id)).join(Student, Intervention.student_id == Student.id).filter(Student.institution_id.in_(ids), Intervention.status == "Completed").scalar() or 0
     employed = sum(1 for row in graduates if row.employed)
     matched = sum(1 for row in graduates if row.employed and row.matched)
     deliverables = db.query(ProjectDeliverable).all()
@@ -1271,6 +1665,8 @@ def summary_report(user: dict = Depends(current_user), db: Session = Depends(get
         "matchRate": round(matched / employed * 100, 1) if employed else 0,
         "programCount": len(programs),
         "openAlerts": open_alerts,
+        "interventionCount": intervention_count,
+        "completedInterventions": completed_interventions,
         "projectDeliverableCount": len(deliverables),
         "projectDeliverablesSubmitted": sum(row.status == "Submitted" for row in deliverables),
         "projectDeliverablesVerified": sum(row.status == "Verified" for row in deliverables),

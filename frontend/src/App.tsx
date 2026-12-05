@@ -2,17 +2,22 @@ import { ChangeEvent, FormEvent, useEffect, useState, type InputHTMLAttributes }
 
 type User = { id: string; email: string; name: string; role: string; institutionId?: string };
 type Institution = { id: string; name: string; province: string; shortName: string; campuses: string[] };
-type Recommendation = { id: string; institutionId: string; name: string; category: string; enrollment: number; baseCapacity: number; demand: number; regionalDemandMean: number; regionalDemandStdDev: number; supplyDemandRatio: number; demandZ: number; recommendedCapacity: number; status: string; skillTags: string[]; skillDemandZ: number | null; matchedSkills: string[] };
+type Recommendation = { id: string; institutionId: string; name: string; category: string; enrollment: number; baseCapacity: number; demand: number; demandSource: string; demandReportingPeriod: string | null; regionalDemandMean: number; regionalDemandStdDev: number; supplyDemandRatio: number | null; demandZ: number; recommendedCapacity: number; status: string; skillTags: string[]; skillDemandZ: number | null; matchedSkills: string[] };
 type LaborSignal = { id: number; occupation: string; category: string; vacancies: number; monthlyGrowth: number; province: string; source: string; reportingPeriod: string; sourceUrl: string; sourceType: string; skillTags: string[] };
+type EmploymentIndicator = { id: number; geography: string; occupationGroup: string; year: number; employedPersons: number; source: string; sourceUrl: string; unit: string };
 type Alert = { id: string; studentId: string; severity: string; message: string; resolved: boolean };
+type Intervention = { id: string; studentId: string; studentName: string; institutionId: string; alertId: string | null; type: string; notes: string; status: string; followUpDate: string | null; createdAt: string; createdBy: string };
 type CapacityPlan = { id: string; programId: string; programName: string; institutionId: string; academicYear: string; term: string; proposedCapacity: number; approvedCapacity: number | null; status: string; rationale: string };
 type TracerMatch = { graduateId: string; graduateName: string; graduateOccupation: string; candidates: Array<{ occupation: string; province: string; vacancies: number; source: string; matchType: string; matchedSkills: string[]; reviewRequired: boolean }> };
 type DeliverableStatus = "Not started" | "In progress" | "Blocked" | "Submitted" | "Verified";
 type ProjectDeliverable = { id: string; category: string; title: string; description: string; ownerRole: string; targetDate: string | null; status: DeliverableStatus; evidenceReference: string; notes: string; updatedAt: string; updatedBy: string };
+type AnalyticsSettings = { demand_z_score_method: "population" | "sample"; skill_z_score_method: "population" | "sample"; capacity_demand_weight: number; capacity_min_adjustment: number; capacity_max_adjustment: number; placement_rate_floor: number; placement_rate_ceiling: number; placement_weight: number; reduce_intake_ratio: number; increase_intake_ratio: number };
 const DELIVERABLE_STATUSES: DeliverableStatus[] = ["Not started", "In progress", "Blocked", "Submitted", "Verified"];
 type Dashboard = {
   zScoreAnalytics: { formula: string; metric: string; comparisonGroup: string; populationSize: number; mean: number; standardDeviation: number; method: string };
   skillZScoreAnalytics: { formula: string; comparisonGroup: string; populationSize: number; mean: number; standardDeviation: number; method: string; skills: Array<{ skill: string; vacancies: number; zScore: number }> };
+  vacancyDataQuality: { activeRecordCount: number; datedRecordCount: number; outOfRegionRecordCount: number; geographies: string[]; categories: string[]; sources: string[]; reportingPeriods: string[]; skillTaggedRecordCount: number; note: string };
+  analyticsSettings: AnalyticsSettings;
   institutions: Institution[];
   graduates: Array<{ id: string; name: string; institutionId: string; programId: string; occupation: string; matched: boolean; skillTags: string[] }>;
   metrics: { institutions: number; programs: number; graduatePlacementRate: number; graduateMatchRate: number; atRiskStudents: number; openAlerts: number };
@@ -90,7 +95,7 @@ function DashboardView({ dashboard, onScan, onResolve, showRetentionTools }: { d
         {metrics.map(([label, value]) => <article key={String(label)} className="rounded-xl border border-slate-200 bg-white p-4"><span className="text-xs text-slate-500">{label}</span><strong className="mt-2 block text-2xl">{value}</strong></article>)}
       </div>
       <div className="mb-4 grid gap-4 xl:grid-cols-[1.5fr_1fr]">
-        <TablePanel title="Enrollment recommendations" headers={["Program", "Supply/Demand", "Z-score", "Recommended", "Action"]} rows={dashboard.recommendations.map((row) => [row.name, String(row.supplyDemandRatio), String(row.demandZ), String(row.recommendedCapacity), row.status])} />
+        <TablePanel title="Enrollment recommendations" headers={["Program", "Supply/Demand", "Z-score", "Recommended", "Action"]} rows={dashboard.recommendations.map((row) => [row.name, row.supplyDemandRatio === null ? "Undefined (zero demand)" : String(row.supplyDemandRatio), String(row.demandZ), String(row.recommendedCapacity), row.status])} />
         <section className="rounded-xl border border-slate-200 bg-white"><div className="border-b border-slate-200 px-5 py-4"><h3 className="font-bold">Top labor signals</h3></div>{dashboard.laborSignals.slice(0, 5).map((signal) => <div key={signal.id} className="flex justify-between border-t border-slate-100 px-5 py-3"><div><strong className="text-sm">{signal.occupation}</strong><p className="text-xs text-slate-500">{signal.province}</p></div><strong className="text-emerald-600">{signal.vacancies}</strong></div>)}</section>
       </div>
       {showRetentionTools && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -101,7 +106,7 @@ function DashboardView({ dashboard, onScan, onResolve, showRetentionTools }: { d
   );
 }
 
-function ZScoreView({ dashboard }: { dashboard: Dashboard }) {
+function ZScoreView({ dashboard, canManage, onSaveSettings }: { dashboard: Dashboard; canManage: boolean; onSaveSettings: (event: FormEvent<HTMLFormElement>) => Promise<void> }) {
   const { zScoreAnalytics: analytics, recommendations } = dashboard;
   const zLabel = (score: number) => score >= 1 ? "Above dataset mean" : score <= -1 ? "Below dataset mean" : "Near dataset mean";
   return (
@@ -115,6 +120,23 @@ function ZScoreView({ dashboard }: { dashboard: Dashboard }) {
         </div>
         <p className="mt-3 text-xs text-slate-500">Interpretation: positive scores indicate demand above the configured dataset mean; negative scores indicate below. A score of 0 is at the mean.</p>
       </section>
+      <section className="rounded-xl border border-amber-200 bg-amber-50 p-5">
+        <h3 className="font-bold">Vacancy input coverage</h3>
+        <p className="mt-1 text-sm text-amber-900">{dashboard.vacancyDataQuality.note}</p>
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {[["Active dated NIR records",String(dashboard.vacancyDataQuality.activeRecordCount)],["NIR geographies represented",dashboard.vacancyDataQuality.geographies.join(", ") || "None"],["Reporting periods",dashboard.vacancyDataQuality.reportingPeriods.join(", ") || "None"],["Sources",dashboard.vacancyDataQuality.sources.join(", ") || "None"],["Categories",dashboard.vacancyDataQuality.categories.join(", ") || "None"],["Skill-tagged records",String(dashboard.vacancyDataQuality.skillTaggedRecordCount)],["Out-of-region dated rows excluded",String(dashboard.vacancyDataQuality.outOfRegionRecordCount)]].map(([label,value]) => <div key={label} className="rounded-lg bg-white p-3"><span className="block text-xs text-slate-500">{label}</span><strong className="mt-1 block text-sm">{value}</strong></div>)}
+        </div>
+      </section>
+      {canManage && <form onSubmit={(event) => onSaveSettings(event).catch((error) => window.alert(error instanceof Error ? error.message : "Could not save analytics settings"))} className="space-y-3 rounded-xl border border-blue-200 bg-white p-5">
+        <div><h3 className="font-bold">Adjust analytics and recommendation policy</h3><p className="mt-1 text-sm text-slate-600">Changes are saved in the system, audited, and applied to current dashboard values and future capacity proposals. Agree on production policy with NIR/CHED stakeholders before use.</p></div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <label className="text-sm">Program-demand standard deviation<select name="demand_z_score_method" defaultValue={dashboard.analyticsSettings.demand_z_score_method} className="mt-1 block w-full rounded border p-2"><option value="population">Population (divide by N)</option><option value="sample">Sample (divide by N−1)</option></select></label>
+          <label className="text-sm">Skill-demand standard deviation<select name="skill_z_score_method" defaultValue={dashboard.analyticsSettings.skill_z_score_method} className="mt-1 block w-full rounded border p-2"><option value="population">Population (divide by N)</option><option value="sample">Sample (divide by N−1)</option></select></label>
+          {[["capacity_demand_weight","Demand Z weight",0,1,0.01],["capacity_min_adjustment","Minimum capacity adjustment",-1,0,0.01],["capacity_max_adjustment","Maximum capacity adjustment",0,3,0.01],["placement_rate_floor","Minimum placement rate",0,1,0.01],["placement_rate_ceiling","Maximum placement rate",0,1,0.01],["placement_weight","Placement weight",0,1,0.01],["increase_intake_ratio","Increase intake below ratio",0.01,100,0.01],["reduce_intake_ratio","Reduce intake above ratio",0.01,100,0.01]].map(([name,label,min,max,step]) => <label key={String(name)} className="text-sm">{String(label)}<input name={String(name)} type="number" required min={Number(min)} max={Number(max)} step={Number(step)} defaultValue={dashboard.analyticsSettings[String(name) as keyof AnalyticsSettings] as number} className="mt-1 block w-full rounded border p-2" /></label>)}
+        </div>
+        <p className="text-xs text-slate-500">Formula: z = (x − mean) ÷ standard deviation. The selected standard-deviation method is shown above. If the comparison group has zero variance, the system returns Z = 0 because relative spread cannot be computed. Intake thresholds use graduates ÷ demand.</p>
+        <button className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Save analytics settings</button>
+      </form>}
       <TablePanel title="Standardized demand by degree program" headers={["Program","Institution","Demand (x)","Configured mean (μ)","Difference (x−μ)","Z-score","Interpretation","Intake recommendation"]} rows={recommendations.map((row) => [row.name,row.institutionId.toUpperCase(),String(row.demand),String(row.regionalDemandMean),String(Number((row.demand-row.regionalDemandMean).toFixed(2))),row.demandZ.toFixed(2),zLabel(row.demandZ),`${row.recommendedCapacity} · ${row.status}`])} />
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <h3 className="font-bold">Skill-demand normalization</h3>
@@ -203,7 +225,8 @@ export default function App() {
   const [user, setUser] = useState<User | null>(JSON.parse(localStorage.getItem("nirUser") || "null"));
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [students, setStudents] = useState<Array<{ id: string; name: string; institutionId: string; yearLevel: number; gpa: number; attendance: number; milestones: number; status: string; notificationConsent: boolean }>>([]);
-  const [operations, setOperations] = useState<{ institutions: Institution[]; integrations: Array<{ name: string; status: string; mode: string }>; compliance: Record<string, string>; dataCounts: Record<string, number> } | null>(null);
+  const [operations, setOperations] = useState<{ institutions: Institution[]; integrations: Array<{ name: string; status: string; mode: string; configured: boolean; credentialConfigured: boolean | null; lastSyncedAt: string | null; lastSyncRecords: string | null }>; compliance: Record<string, string>; dataCounts: Record<string, number>; dataReadiness: { institutionCount: number; institutionsWithPrograms: number; programCount: number; programsWithSkillTags: number; laborSignalCount: number; datedLaborSignalCount: number; demoLaborSignalCount: number; note: string } } | null>(null);
+  const [employmentIndicators, setEmploymentIndicators] = useState<EmploymentIndicator[]>([]);
   const [users, setUsers] = useState<Array<{id:string;email:string;name:string;role:string;institutionId:string|null}>>([]);
   const [audit, setAudit] = useState<Array<{ id: number; actor: string; role: string; action: string; details: string }>>([]);
   const [report, setReport] = useState<Record<string, unknown> | null>(null);
@@ -211,11 +234,15 @@ export default function App() {
   const [tracerMatches, setTracerMatches] = useState<TracerMatch[]>([]);
   const [projectDeliverables, setProjectDeliverables] = useState<ProjectDeliverable[]>([]);
   const [notifications, setNotifications] = useState<Array<{ id: string; studentId: string; channel: string; status: string; result: string; attemptCount: number; createdAt: string }>>([]);
+  const [interventions, setInterventions] = useState<Intervention[]>([]);
   const [newUserRole, setNewUserRole] = useState("institution");
   const [newUserInstitution, setNewUserInstitution] = useState("");
   const [graduateEmployed, setGraduateEmployed] = useState(false);
   const [view, setView] = useState("Dashboard");
   const [loginError, setLoginError] = useState("");
+  const [authView, setAuthView] = useState(() => new URLSearchParams(window.location.hash.slice(1)).has("reset") ? "reset" : "login");
+  const [resetToken, setResetToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("reset") || "");
+  const [authMessage, setAuthMessage] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
   const [capacityPlanMessage, setCapacityPlanMessage] = useState("");
@@ -239,7 +266,9 @@ export default function App() {
       const data = await api("/api/dashboard");
       setDashboard(data);
       if (user?.role === "admin" || user?.role === "institution") setStudents(await api("/api/students"));
+      if (user?.role === "admin" || user?.role === "institution") setInterventions(await api("/api/interventions"));
       setOperations(await api("/api/operations"));
+      setEmploymentIndicators(await api("/api/employment-indicators"));
       setReport(await api("/api/reports/summary"));
       setCapacityPlans(await api("/api/capacity/plans"));
       setTracerMatches(await api("/api/tracer/matches"));
@@ -272,12 +301,63 @@ export default function App() {
     }
   }
 
+  async function requestPasswordReset(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      const result = await api("/api/auth/password-reset/request", { method: "POST", body: JSON.stringify({ email: form.get("email") }) });
+      setAuthMessage(result.message);
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Could not request a password reset");
+    }
+  }
+
+  async function confirmPasswordReset(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginError("");
+    const form = new FormData(event.currentTarget);
+    const newPassword = String(form.get("new_password") || "");
+    if (newPassword !== String(form.get("confirm_password") || "")) {
+      setLoginError("The passwords do not match.");
+      return;
+    }
+    try {
+      await api("/api/auth/password-reset/confirm", { method: "POST", body: JSON.stringify({ token: resetToken, new_password: newPassword }) });
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      setResetToken("");
+      setAuthView("login");
+      setAuthMessage("Password reset. Sign in with your new password.");
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Could not reset password");
+    }
+  }
+
   async function runRetentionScan() {
     await api("/api/alerts/run", { method: "POST", body: "{}" });
     await refresh();
   }
   async function resolveAlert(id: string) {
     await api(`/api/alerts/${id}`, { method: "PATCH", body: JSON.stringify({ resolved: true }) });
+    await refresh();
+  }
+  async function recordIntervention(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    await api("/api/interventions", { method: "POST", body: JSON.stringify({
+      student_id: form.get("student_id"),
+      alert_id: form.get("alert_id") || null,
+      intervention_type: form.get("intervention_type"),
+      notes: form.get("notes"),
+      status: form.get("status"),
+      follow_up_date: form.get("follow_up_date") || null,
+    }) });
+    formElement.reset();
+    await refresh();
+  }
+  async function updateIntervention(id: string, updates: { status?: string; follow_up_date?: string | null }) {
+    await api(`/api/interventions/${id}`, { method: "PATCH", body: JSON.stringify(updates) });
     await refresh();
   }
   async function addLaborSignal(event: FormEvent<HTMLFormElement>) {
@@ -349,6 +429,27 @@ export default function App() {
       input.value = "";
     }
   }
+  async function importEmploymentIndicatorsCsv(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const result = await api("/api/import/employment-indicators", { method: "POST", body: JSON.stringify({ csv: await file.text() }) });
+      window.alert(`Employment indicators saved: ${result.imported} inserted, ${result.updated} updated. Values were normalized to persons and excluded from vacancy Z-scores.`);
+      await refresh();
+    } finally {
+      input.value = "";
+    }
+  }
+  function downloadEmploymentIndicatorTemplate() {
+    const blob = new Blob(["geography,occupation_group,year,value,unit,source,source_url\r\n"], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "psa-employment-indicators-template.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
   function downloadLaborSignalTemplate() {
     const blob = new Blob(["occupation,category,vacancies,province,source,reporting_period,monthly_growth,skill_tags,source_url\r\n"], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -378,6 +479,17 @@ export default function App() {
     const update = Object.fromEntries(form.entries());
     await api("/api/compliance", { method: "PATCH", body: JSON.stringify(update) });
     await refresh();
+  }
+  async function saveAnalyticsSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const settings: Record<string, FormDataEntryValue | number> = Object.fromEntries(form.entries());
+    for (const key of Object.keys(settings)) {
+      if (key !== "demand_z_score_method" && key !== "skill_z_score_method") settings[key] = Number(settings[key]);
+    }
+    await api("/api/analytics/settings", { method: "PATCH", body: JSON.stringify(settings) });
+    await refresh();
+    setActionSuccess("Analytics settings saved and applied.");
   }
   async function addInstitution(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -415,6 +527,18 @@ export default function App() {
     formElement.reset();
     setNewUserRole("institution");
     setNewUserInstitution("");
+    await refresh();
+  }
+  async function updateAccountEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    const result = await api("/api/auth/email", { method: "PUT", body: JSON.stringify({ email: form.get("email"), current_password: form.get("current_password") }) });
+    const updatedUser = { ...user!, email: result.email };
+    localStorage.setItem("nirUser", JSON.stringify(updatedUser));
+    setUser(updatedUser);
+    formElement.reset();
+    setActionSuccess("Account email updated. Use the new email address next time you sign in.");
     await refresh();
   }
   async function removeUser(id: string) {
@@ -503,6 +627,7 @@ export default function App() {
     setTracerMatches([]);
     setProjectDeliverables([]);
     setNotifications([]);
+    setInterventions([]);
     setView("Dashboard");
     setLoginError("");
     setActionError("");
@@ -524,15 +649,33 @@ export default function App() {
 
   if (!token || !user) return (
     <main className="min-h-screen grid place-items-center bg-gradient-to-br from-blue-50 via-slate-50 to-emerald-50 p-4">
-      <form onSubmit={login} className="w-full max-w-md rounded-2xl bg-white p-8 shadow-xl">
+      <section className="w-full max-w-md rounded-2xl bg-white p-8 shadow-xl">
         <div className="mb-6 grid h-14 w-14 place-items-center rounded-xl bg-navy text-sm font-bold text-white">NIR</div>
         <p className="text-xs font-bold uppercase tracking-wider text-blue-600">Negros Island Region HEI Network</p>
         <h1 className="mt-2 text-3xl font-bold">Graduate Supply &amp; Demand</h1>
-        <label className="mt-6 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="username" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
-        <label className="mt-4 block text-sm font-semibold text-slate-600">Password<PasswordInput name="password" autoComplete="current-password" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
-        {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
-        <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Sign in</button>
-      </form>
+        {authView === "reset" ? <form onSubmit={confirmPasswordReset}>
+          <h2 className="mt-6 font-bold">Choose a new password</h2>
+          <label className="mt-4 block text-sm font-semibold text-slate-600">New password<PasswordInput name="new_password" autoComplete="new-password" minLength={12} maxLength={200} required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+          <label className="mt-4 block text-sm font-semibold text-slate-600">Confirm new password<PasswordInput name="confirm_password" autoComplete="new-password" minLength={12} maxLength={200} required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+          {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
+          <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Reset password</button>
+        </form> : authView === "request-reset" ? <form onSubmit={requestPasswordReset}>
+          <h2 className="mt-6 font-bold">Reset your password</h2>
+          <p className="mt-2 text-sm text-slate-600">Enter your account email. If it matches an account and email delivery is configured, we’ll send a reset link.</p>
+          <label className="mt-4 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="email" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+          {authMessage && <p role="status" className="mt-3 text-sm text-emerald-700">{authMessage}</p>}
+          {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
+          <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Send reset link</button>
+          <button type="button" onClick={() => { setAuthView("login"); setAuthMessage(""); setLoginError(""); }} className="mt-3 w-full text-sm text-blue-700 underline">Back to sign in</button>
+        </form> : <form onSubmit={login}>
+          <label className="mt-6 block text-sm font-semibold text-slate-600">Email<input name="email" type="email" autoComplete="username" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+          <label className="mt-4 block text-sm font-semibold text-slate-600">Password<PasswordInput name="password" autoComplete="current-password" required className="mt-2 w-full rounded-lg border border-slate-200 px-3 py-3" /></label>
+          {authMessage && <p role="status" className="mt-3 text-sm text-emerald-700">{authMessage}</p>}
+          {loginError && <p className="mt-3 text-sm text-red-600">{loginError}</p>}
+          <button className="mt-5 w-full rounded-lg bg-blue px-4 py-3 font-bold text-white">Sign in</button>
+          <button type="button" onClick={() => { setAuthView("request-reset"); setAuthMessage(""); setLoginError(""); }} className="mt-4 w-full text-sm text-blue-700 underline">Forgot password?</button>
+        </form>}
+      </section>
     </main>
   );
 
@@ -550,10 +693,11 @@ export default function App() {
           {actionSuccess && <div role="status" className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{actionSuccess}</div>}
           {actionError && <div role="alert" className="mb-4 flex justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{actionError}<button onClick={() => setActionError("")}>Dismiss</button></div>}
           {view === "Dashboard" && dashboard && <DashboardView dashboard={dashboard} onScan={() => runRetentionScan().catch(showActionError)} onResolve={(id) => resolveAlert(id).catch(showActionError)} showRetentionTools={user.role !== "analyst"} />}
-          {view === "Z-Score Analytics" && dashboard && <ZScoreView dashboard={dashboard} />}
+          {view === "Z-Score Analytics" && dashboard && <ZScoreView dashboard={dashboard} canManage={user.role === "admin"} onSaveSettings={saveAnalyticsSettings} />}
           {view === "Enrollment Capacity" && dashboard && <div className="space-y-4">
             {user.role === "admin" && <form onSubmit={(event) => generateCapacityPlan(event).catch(showActionError)} className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4"><div><label className="block text-xs text-slate-500">Academic year</label><input name="academic_year" required pattern="[0-9]{4}-[0-9]{4}" placeholder="2026-2027" defaultValue="2026-2027" className="rounded border p-2"/></div><div><label className="block text-xs text-slate-500">Term</label><select name="term" className="rounded border p-2"><option>1st Semester</option><option>2nd Semester</option><option>Summer</option></select></div><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Generate regional cap proposals</button></form>}
-            <TablePanel title="Program capacity analysis" headers={["Institution / Program","Enrollment","Base capacity","Demand","Recommended","Demand Z-score","Skill Z-score","Action"]} rows={dashboard.recommendations.map((row) => [row.name,String(row.enrollment),String(row.baseCapacity),String(row.demand),String(row.recommendedCapacity),String(row.demandZ),row.skillDemandZ === null ? "Not scored" : String(row.skillDemandZ),row.status])} />
+            <p className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-900">Demand uses category vacancy totals for a dated reporting period. When multiple periods exist, the system selects the latest consistent YYYY-MM month or YYYY-Qn quarter; ambiguous or placeholder periods and categories without labor signals use the manually entered program demand. These figures are planning inputs and do not change enrollment records automatically.</p>
+            <TablePanel title="Program capacity analysis" headers={["Institution / Program","Enrollment","Base capacity","Demand","Demand source / period","Recommended","Demand Z-score","Skill Z-score","Action"]} rows={dashboard.recommendations.map((row) => [row.name,String(row.enrollment),String(row.baseCapacity),String(row.demand),`${row.demandSource}${row.demandReportingPeriod ? ` · ${row.demandReportingPeriod}` : ""}`,String(row.recommendedCapacity),String(row.demandZ),row.skillDemandZ === null ? "Not scored" : String(row.skillDemandZ),row.status])} />
             <div id="capacity-plans" className="scroll-mt-4">
               {capacityPlanMessage && <p role="status" className="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{capacityPlanMessage}</p>}
               <TablePanel title="Academic-term capacity plans" headers={["Program","Academic year","Term","Proposed","Approved","Status","Decision"]} rows={capacityPlans.map((plan) => [plan.programName,plan.academicYear,plan.term,String(plan.proposedCapacity),plan.approvedCapacity === null ? "—" : String(plan.approvedCapacity),plan.status,user.role === "admin" && plan.status !== "Approved" ? "Approve proposal" : "—"])} />
@@ -572,6 +716,16 @@ export default function App() {
             </form>
             <div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import students CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importCsv("students", event).catch(showActionError)} /></label><button onClick={() => exportCsv("students").catch(showActionError)} className="rounded-lg border bg-white px-4 py-2 text-sm">Export students CSV</button><button type="button" onClick={printCurrentSection} className="rounded-lg border bg-white px-4 py-2 text-sm">Print / Save PDF</button><button onClick={() => runRetentionScan().catch(showActionError)} className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Run retention scan</button></div>
             <div className="print-target"><TablePanel title="Retention monitoring" headers={["Student","Institution","Year","GPA","Attendance","Milestones","Status","Alert consent"]} rows={students.map((row) => [row.name,row.institutionId,String(row.yearLevel),String(row.gpa),`${row.attendance}%`,`${row.milestones}/5`,row.status,row.notificationConsent ? "Yes" : "No"])} /></div>
+            <form onSubmit={(event) => recordIntervention(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-3">
+              <h3 className="font-bold md:col-span-3">Record student support intervention</h3>
+              <select name="student_id" required className="rounded border p-2"><option value="">Select student</option>{students.map((student) => <option key={student.id} value={student.id}>{student.name} · {student.id}</option>)}</select>
+              <input name="intervention_type" required minLength={2} maxLength={100} placeholder="Advising, tutoring, referral…" className="rounded border p-2" />
+              <select name="status" className="rounded border p-2"><option>Planned</option><option>In progress</option><option>Completed</option><option>Referred</option></select>
+              <input name="follow_up_date" type="date" className="rounded border p-2" aria-label="Follow-up date" />
+              <textarea name="notes" maxLength={4000} placeholder="Brief action notes (avoid unnecessary sensitive details)" className="rounded border p-2 md:col-span-2" />
+              <button className="rounded-lg bg-blue px-4 py-2 font-bold text-white md:col-span-3">Save intervention</button>
+            </form>
+            <section className="space-y-2 print-target"><h3 className="font-bold">Intervention history</h3>{interventions.length === 0 ? <p className="rounded-lg border bg-white p-4 text-sm text-slate-500">No interventions recorded yet.</p> : interventions.map((row) => <article key={row.id} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-[1fr_auto_auto]"><div><strong>{row.studentName} · {row.type}</strong><p className="mt-1 text-xs text-slate-500">{row.institutionId} · recorded by {row.createdBy} on {new Date(row.createdAt).toLocaleDateString()}</p>{row.notes && <p className="mt-2 text-sm text-slate-700">{row.notes}</p>}</div><label className="text-xs text-slate-500">Status<select value={row.status} onChange={(event) => updateIntervention(row.id, { status: event.target.value }).catch(showActionError)} className="mt-1 block rounded border p-2 text-sm"><option>Planned</option><option>In progress</option><option>Completed</option><option>Referred</option></select></label><label className="text-xs text-slate-500">Follow-up date<input type="date" value={row.followUpDate || ""} onChange={(event) => updateIntervention(row.id, { follow_up_date: event.target.value || null }).catch(showActionError)} className="mt-1 block rounded border p-2 text-sm" /></label></article>)}</section>
           </div>}
           {view === "Graduate Tracer" && dashboard && <div className="space-y-4"><div className="grid gap-4 md:grid-cols-3"><article className="rounded-xl border border-slate-200 bg-white p-5"><span className="text-sm text-slate-500">Employment rate</span><strong className="mt-2 block text-3xl">{dashboard.metrics.graduatePlacementRate}%</strong></article><article className="rounded-xl border border-slate-200 bg-white p-5"><span className="text-sm text-slate-500">Degree match</span><strong className="mt-2 block text-3xl">{dashboard.metrics.graduateMatchRate}%</strong></article></div>{user.role !== "analyst" && <form onSubmit={(event) => addGraduate(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4">
             <input name="id" required placeholder="Graduate record ID" className="rounded border p-2" /><input name="name" required placeholder="Graduate name" className="rounded border p-2" />
@@ -583,7 +737,7 @@ export default function App() {
           {view === "Proposal Delivery" && <ProjectDeliverablesView deliverables={projectDeliverables} canManage={user.role === "admin"} onCreate={(event) => createProjectDeliverable(event).catch(showActionError)} onUpdate={(event, id) => updateProjectDeliverable(event, id).catch(showActionError)} />}
           {view === "Labor Signals" && dashboard && <div className="space-y-4">
             {(user.role === "admin" || user.role === "analyst") && <form onSubmit={(event) => addLaborSignal(event).catch(showActionError)} className="grid gap-2 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-3 lg:grid-cols-5">{["occupation","category","province","source"].map((name) => <input key={name} name={name} required placeholder={name} className="rounded-lg border border-slate-200 px-3 py-2" />)}<input name="reporting_period" required placeholder="Reporting period (e.g. 2025-Q4)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="source_url" type="url" placeholder="Source URL (optional)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="skill_tags" placeholder="Skill tags (comma separated)" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="vacancies" required min="0" type="number" placeholder="Vacancies" className="rounded-lg border border-slate-200 px-3 py-2" /><input name="monthlyGrowth" required type="number" step="0.1" placeholder="Growth %" className="rounded-lg border border-slate-200 px-3 py-2" /><button className="rounded-lg bg-blue px-4 py-2 font-bold text-white lg:col-span-5">Add signal</button></form>}
-            {(user.role === "admin" || user.role === "analyst") && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Import aggregated labor data</h3><p className="my-2 text-sm text-slate-600">Use one complete snapshot per source and reporting period. Re-importing replaces that source's previous uploaded snapshot, including removing omitted uploaded rows. Do not include personal data. Upload provenance does not certify that a source is official or approved.</p><div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import labor signals CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importLaborSignalsCsv(event).catch(showActionError)} /></label><button onClick={downloadLaborSignalTemplate} className="rounded-lg border bg-white px-4 py-2 text-sm">Download CSV template</button><button type="button" onClick={printCurrentSection} className="rounded-lg border bg-white px-4 py-2 text-sm">Print / Save PDF</button></div></section>}
+            {(user.role === "admin" || user.role === "analyst") && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Import NIR vacancy snapshot</h3><p className="my-2 text-sm text-slate-600">Use one complete snapshot per source and reporting period. Only Negros Occidental, Negros Oriental, Siquijor, Bacolod City, and Negros Island Region are accepted; national and out-of-region vacancy figures are rejected. Re-importing replaces that source's prior uploaded snapshot. Confirm source authorization, geography, units, and reporting period before import.</p><div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import vacancy CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importLaborSignalsCsv(event).catch(showActionError)} /></label><button onClick={downloadLaborSignalTemplate} className="rounded-lg border bg-white px-4 py-2 text-sm">Download vacancy CSV template</button><button type="button" onClick={printCurrentSection} className="rounded-lg border bg-white px-4 py-2 text-sm">Print / Save PDF</button></div></section>}
             <div className="print-target"><TablePanel title="Labor demand signals" headers={["Occupation","Category","Province","Source","Reporting period","Provenance","Source URL","Vacancies","Growth","Skill tags"]} rows={dashboard.laborSignals.map((row) => [row.occupation,row.category,row.province,row.source,row.reportingPeriod,row.sourceType,row.sourceUrl || "—",String(row.vacancies),`${row.monthlyGrowth}%`,row.skillTags.join(", ") || "—"])} /></div>
           </div>}
           {view === "Pilot Operations" && operations && <div className="space-y-4">
@@ -608,14 +762,24 @@ export default function App() {
                 <button className="rounded-lg bg-blue px-4 py-2 font-bold text-white">Create account</button>
               </form>
             </div>}
+            <section className="space-y-3 rounded-xl border border-amber-200 bg-white p-4">
+              <div><h3 className="font-bold">NIR data readiness</h3><p className="mt-1 text-sm text-amber-800">{operations.dataReadiness.note}</p></div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {[["Institutions with programs",`${operations.dataReadiness.institutionsWithPrograms} / ${operations.dataReadiness.institutionCount}`],["Programs with skill tags",`${operations.dataReadiness.programsWithSkillTags} / ${operations.dataReadiness.programCount}`],["Dated labor records",`${operations.dataReadiness.datedLaborSignalCount} / ${operations.dataReadiness.laborSignalCount}`],["Demo labor records",String(operations.dataReadiness.demoLaborSignalCount)]].map(([label,value]) => <article key={label} className="rounded-lg bg-slate-50 p-3"><span className="block text-xs text-slate-500">{label}</span><strong className="mt-1 block text-lg">{value}</strong></article>)}
+              </div>
+              <p className="text-xs text-slate-600">Verify the official HEI/program roster and labor-source permissions through Proposal Delivery before treating coverage as region-wide.</p>
+            </section>
             <TablePanel title="HEI institutions and campuses" headers={["Institution","Province","Campuses"]} rows={operations.institutions.map((row) => [row.name,row.province,row.campuses.join(", ")])} />
             {user.role === "admin" && <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="font-bold">Maintain NIR program skill tags</h3><p className="mb-3 text-xs text-slate-500">Use an agreed vocabulary; tags are matched exactly after case and separator normalization.</p><div className="space-y-2">{dashboard?.recommendations.map((program) => <form key={program.id} onSubmit={(event) => updateProgramSkills(event, program.id).catch(showActionError)} className="grid gap-2 sm:grid-cols-[1fr_2fr_auto]"><label className="self-center text-sm">{program.name}</label><input name="skill_tags" defaultValue={program.skillTags.join(", ")} placeholder="Comma-separated skill tags" className="rounded border p-2 text-sm"/><button type="submit" className="rounded border px-3 py-2 text-sm">Save tags</button></form>)}</div></section>}
             {(user.role === "admin" || user.role === "institution") && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white"><div className="flex items-center justify-between border-b px-4 py-3"><h3 className="font-bold">Student alert deliveries</h3>{user.role === "admin" && <button onClick={() => retryNotifications().catch(showActionError)} className="rounded border px-3 py-1 text-sm">Retry pending/failed</button>}</div><TablePanel title="" headers={["Student record","Channel","Status","Provider result","Attempts","Created"]} rows={notifications.map((item) => [item.studentId,item.channel,item.status,item.result,String(item.attemptCount),new Date(item.createdAt).toLocaleString()])} /></section>}
-            <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-3 font-bold">Authorized external feeds</h3><div className="grid gap-3 md:grid-cols-2">{operations.integrations.map((row) => {const provider = row.name.includes("DOLE") ? "dole" : row.name.includes("PESO") ? "peso" : row.name.includes("DepEd") ? "deped" : row.name.includes("PhilJobNet") ? "philjobnet" : row.name.includes("Industry") ? "industry" : null; return <div key={row.name} className="rounded-lg border border-slate-100 p-3"><strong>{row.name}</strong><p className="text-sm text-slate-600">{row.status} · {row.mode}</p>{user.role !== "institution" && provider && <button onClick={() => syncFeed(provider).catch(showActionError)} className="mt-2 rounded border px-3 py-1 text-sm">Sync {provider} feed</button>}</div>;})}</div></section>
+            <section className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-3 font-bold">Authorized external feeds</h3><p className="mb-3 text-xs text-slate-600">A configured endpoint is not proof of authorization or a successful sync. The system accepts HTTPS endpoints only, records the last successful sync, and never displays credential values here.</p><div className="grid gap-3 md:grid-cols-2">{operations.integrations.map((row) => {const provider = row.name.includes("DOLE") ? "dole" : row.name.includes("PESO") ? "peso" : row.name.includes("DepEd") ? "deped" : row.name.includes("PhilJobNet") ? "philjobnet" : row.name.includes("Industry") ? "industry" : null; return <div key={row.name} className="rounded-lg border border-slate-100 p-3"><strong>{row.name}</strong><p className="text-sm text-slate-600">{row.status} · {row.mode}</p>{row.lastSyncedAt && <p className="text-xs text-slate-500">Records in last successful response: {row.lastSyncRecords}</p>}{provider && <p className="text-xs text-slate-500">Credential configured: {row.credentialConfigured ? "Yes" : "No / confirm public access"}</p>}{user.role !== "institution" && provider && row.configured && <button onClick={() => syncFeed(provider).catch(showActionError)} className="mt-2 rounded border px-3 py-1 text-sm">Test sync {provider}</button>}</div>;})}</div></section>
+            <section className="rounded-xl border border-blue-100 bg-blue-50 p-4"><h3 className="font-bold">Official PSA NIR statistical sources</h3><p className="mt-1 text-sm text-slate-700">These are official statistical references for regional labor-force indicators. They are not occupation-level vacancy feeds, so importing them as vacancies would distort the system’s demand Z-scores.</p><div className="mt-3 flex flex-wrap gap-3 text-sm"><a className="rounded border border-blue-200 bg-white px-3 py-2 text-blue-800 underline" href="https://rssonir.psa.gov.ph/statistics/lfs/stat-tables" target="_blank" rel="noreferrer">PSA NIR LFS statistical tables (includes 2024–2025 workbook)</a><a className="rounded border border-blue-200 bg-white px-3 py-2 text-blue-800 underline" href="https://openstat.psa.gov.ph/Database/Demographic-and-Social-Statistics/Labor-and-Employment" target="_blank" rel="noreferrer">PSA OpenSTAT labor data</a><a className="rounded border border-blue-200 bg-white px-3 py-2 text-blue-800 underline" href="https://openstat.psa.gov.ph/API-Documentation" target="_blank" rel="noreferrer">OpenSTAT API guide</a></div><p className="mt-3 text-xs text-slate-600">OpenSTAT requires selecting a specific table and generating its API query URL and request body. Confirm the selected table’s geography, period, units, and access terms before using it in an analysis.</p></section>
+            <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4"><div><h3 className="font-bold">PSA employment-by-occupation indicators</h3><p className="mt-1 text-sm text-slate-600">Import reshaped observations from OpenSTAT Table 11.9 or an approved PSA NIR LFS workbook. Table 11.9 reports employed persons in thousands; select a single year and region and convert the export to one row per occupation group. The import converts “thousands” to persons. These records are stored separately and never feed vacancy Z-scores.</p></div>{(user.role === "admin" || user.role === "analyst") && <div className="flex flex-wrap gap-3"><label className="rounded-lg border bg-white px-4 py-2 text-sm">Import employment indicators CSV<input className="ml-2 max-w-48" type="file" accept=".csv,text/csv" onChange={(event) => importEmploymentIndicatorsCsv(event).catch(showActionError)} /></label><button onClick={downloadEmploymentIndicatorTemplate} className="rounded-lg border bg-white px-4 py-2 text-sm">Download import template</button></div>}<TablePanel title={`Stored observations (${employmentIndicators.length})`} headers={["Geography","Occupation group","Year","Employed persons","Source"]} rows={employmentIndicators.slice(0,50).map((row) => [row.geography,row.occupationGroup,String(row.year),Math.round(row.employedPersons).toLocaleString(),row.source])} />{employmentIndicators.length > 50 && <p className="text-xs text-slate-500">Showing the 50 most recent observations. All {employmentIndicators.length} are stored.</p>}</section>
             {user.role === "admin" && <form onSubmit={(event) => updateCompliance(event).catch(showActionError)} className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-1 font-bold">Compliance checklist tracker</h3><p className="mb-3 text-xs text-amber-700">Status tracking only. Selecting “Approved” does not grant IRB, privacy, security, or agency approval.</p><div className="grid gap-3 sm:grid-cols-2">{Object.entries(operations.compliance).map(([key,value]) => <label key={key} className="text-sm">{key}<select name={key} defaultValue={value} className="mt-1 block w-full rounded border p-2">{["Pending","In progress","Approved","Prepared","Draft"].map((option) => <option key={option}>{option}</option>)}</select></label>)}</div><button className="mt-3 rounded-lg bg-blue px-4 py-2 font-bold text-white">Save compliance statuses</button></form>}
+            <form onSubmit={(event) => updateAccountEmail(event).catch(showActionError)} className="rounded-xl border border-slate-200 bg-white p-4"><h3 className="mb-1 font-bold">Change my sign-in email</h3><p className="mb-3 text-xs text-slate-600">Confirm your current password. The new email must not belong to another account.</p><div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">New email<input name="email" type="email" required defaultValue={user.email} className="mt-1 block w-full rounded border p-2"/></label><label className="text-sm">Current password<input name="current_password" type="password" required autoComplete="current-password" className="mt-1 block w-full rounded border p-2"/></label></div><button className="mt-3 rounded-lg bg-blue px-4 py-2 font-bold text-white">Update email</button></form>
             {user.role === "admin" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white"><div className="border-b px-4 py-3 font-bold">User accounts</div>{users.map((account) => <div key={account.id} className="flex items-center justify-between border-t px-4 py-3 text-sm"><div><strong>{account.name}</strong><span className="ml-2 text-slate-500">{account.email} · {account.role}{account.institutionId ? ` · ${account.institutionId}` : ""}</span></div>{account.id !== user.id && <button onClick={() => removeUser(account.id).catch(showActionError)} className="rounded border border-red-200 px-3 py-1 text-red-700">Remove</button>}</div>)}</section>}
           </div>}
-          {view === "Reports" && report && <section id="report-print" className="print-target rounded-xl border border-slate-200 bg-white p-5"><div className="no-print mb-5 flex flex-wrap items-center justify-between gap-3"><h3 className="font-bold">Pilot summary report</h3><div className="flex flex-wrap gap-2"><button onClick={printCurrentSection} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-bold">Print / Save PDF</button><button onClick={downloadReport} className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Download JSON</button></div></div><h3 className="mb-5 hidden text-xl font-bold print:block">Pilot summary report</h3><div className="report-grid grid gap-3 sm:grid-cols-3">{Object.entries(report).filter(([key]) => ["institutions","studentCount","graduateCount","employmentRate","matchRate","openAlerts","projectDeliverableCount","projectDeliverablesSubmitted","projectDeliverablesVerified","projectDeliverablesBlocked"].includes(key)).map(([key,value]) => <article key={key} className="report-card rounded-lg bg-slate-50 p-4"><span className="text-xs text-slate-500">{key}</span><strong className="mt-2 block text-2xl">{String(value)}</strong></article>)}</div></section>}
+          {view === "Reports" && report && <section id="report-print" className="print-target rounded-xl border border-slate-200 bg-white p-5"><div className="no-print mb-5 flex flex-wrap items-center justify-between gap-3"><h3 className="font-bold">Pilot summary report</h3><div className="flex flex-wrap gap-2"><button onClick={printCurrentSection} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-bold">Print / Save PDF</button><button onClick={downloadReport} className="rounded-lg bg-blue px-4 py-2 text-sm font-bold text-white">Download JSON</button></div></div><h3 className="mb-5 hidden text-xl font-bold print:block">Pilot summary report</h3><div className="report-grid grid gap-3 sm:grid-cols-3">{Object.entries(report).filter(([key]) => ["institutions","studentCount","graduateCount","employmentRate","matchRate","openAlerts","interventionCount","completedInterventions","projectDeliverableCount","projectDeliverablesSubmitted","projectDeliverablesVerified","projectDeliverablesBlocked"].includes(key)).map(([key,value]) => <article key={key} className="report-card rounded-lg bg-slate-50 p-4"><span className="text-xs text-slate-500">{key}</span><strong className="mt-2 block text-2xl">{String(value)}</strong></article>)}</div></section>}
           {view === "Audit Log" && <TablePanel title="System audit log" headers={["Actor","Role","Action","Details"]} rows={audit.map((row) => [row.actor,row.role,row.action,row.details])} />}
         </div>
       </main>
