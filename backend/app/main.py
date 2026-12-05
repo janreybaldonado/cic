@@ -369,7 +369,9 @@ def send_account_email(recipient: str, subject: str, content: str):
 
 @app.post("/api/auth/password-reset/request")
 def request_password_reset(body: PasswordResetRequest, db: Session = Depends(get_db)):
-    account = db.query(User).filter(User.email == body.email).first()
+    # PasswordResetRequest case-folds addresses; compare against the stored
+    # address the same way so mixed-case account emails still resolve.
+    account = db.query(User).filter(func.lower(User.email) == body.email).first()
     brevo_configured = os.getenv("BREVO_API_KEY") and os.getenv("BREVO_FROM")
     smtp_configured = all(os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "SMTP_USERNAME", "SMTP_PASSWORD"))
     if account and (brevo_configured or smtp_configured):

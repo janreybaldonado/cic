@@ -609,6 +609,22 @@ class WorkflowTests(unittest.TestCase):
             )
         self.assertEqual(reused_token.exception.status_code, 400)
 
+    def test_password_reset_matches_mixed_case_stored_account_email(self):
+        account = self.db.query(User).filter_by(id="u-1").one()
+        account.email = "Janrey.baldonado@chmsu.edu.ph"
+        self.db.commit()
+        with patch.dict(os.environ, {
+            "BREVO_API_KEY": "test-brevo-api-key",
+            "BREVO_FROM": "Janrey.baldonado@chmsu.edu.ph",
+            "FRONTEND_ORIGINS": "https://nir-gsds-web.onrender.com",
+        }), patch("app.main.send_account_email", return_value=True) as send_email:
+            main.request_password_reset(
+                PasswordResetRequest(email="janrey.baldonado@chmsu.edu.ph"),
+                self.db,
+            )
+        send_email.assert_called_once()
+        self.assertEqual(send_email.call_args.args[0], "Janrey.baldonado@chmsu.edu.ph")
+
     def test_password_reset_request_returns_generic_message_for_unknown_email(self):
         with patch.dict(os.environ, {"SMTP_HOST": "smtp.example.test", "SMTP_FROM": "noreply@example.test"}), \
                 patch("app.main.send_account_email") as send_email:
