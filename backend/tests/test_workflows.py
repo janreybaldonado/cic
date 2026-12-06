@@ -441,6 +441,59 @@ class WorkflowTests(unittest.TestCase):
                     main.sync_labor_feed("peso", self.user, self.db)
         self.assertEqual(period_error.exception.status_code, 422)
 
+    def test_philjobnet_feed_requires_complete_snapshot_and_removes_stale_rows(self):
+        response = MagicMock()
+        response.status = 200
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        base = {
+            "complete_snapshot": True,
+            "source": "PhilJobNet",
+            "reporting_period": "2026-Q4",
+            "data": [
+                {"occupation": "IT Support", "category": "IT", "vacancies": 4, "province": "Negros Occidental", "source_url": "https://philjobnet.gov.ph/job-vacancies/job/example-1"},
+                {"occupation": "Nurse", "category": "Health", "vacancies": 3, "province": "Negros Oriental", "source_url": "https://philjobnet.gov.ph/job-vacancies/job/example-2"},
+            ],
+        }
+        response.read.return_value = json.dumps(base).encode()
+        with patch.dict(os.environ, {"PHILJOBNET_FEED_URL": "https://feed.example.test", "PHILJOBNET_FEED_API_KEY": ""}):
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                first = main.sync_labor_feed("philjobnet", self.user, self.db)
+            self.assertEqual(first["imported"], 2)
+            base["data"] = [{"occupation": "IT Support", "category": "IT", "vacancies": 5, "province": "Negros Occidental", "source_url": "https://philjobnet.gov.ph/job-vacancies/job/example-1"}]
+            response.read.return_value = json.dumps(base).encode()
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                second = main.sync_labor_feed("philjobnet", self.user, self.db)
+        self.assertEqual(second["updated"], 1)
+        self.assertEqual(second["removed"], 1)
+        rows = self.db.query(LaborSignal).filter_by(source="PhilJobNet", source_type="feed").all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].vacancies, 5)
+
+    def test_philjobnet_feed_rejects_non_snapshot_and_missing_opening_counts(self):
+        response = MagicMock()
+        response.status = 200
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        response.read.return_value = b'{"data":[]}'
+        with patch.dict(os.environ, {"PHILJOBNET_FEED_URL": "https://feed.example.test", "PHILJOBNET_FEED_API_KEY": ""}):
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                with self.assertRaises(HTTPException) as snapshot_error:
+                    main.sync_labor_feed("philjobnet", self.user, self.db)
+        self.assertEqual(snapshot_error.exception.status_code, 422)
+
+        response.read.return_value = json.dumps({
+            "complete_snapshot": True,
+            "source": "PhilJobNet",
+            "reporting_period": "2026-Q4",
+            "data": [{"occupation": "IT Support", "category": "IT", "province": "Negros Occidental"}],
+        }).encode()
+        with patch.dict(os.environ, {"PHILJOBNET_FEED_URL": "https://feed.example.test", "PHILJOBNET_FEED_API_KEY": ""}):
+            with patch("app.main.urllib.request.urlopen", return_value=response):
+                with self.assertRaises(HTTPException) as counts_error:
+                    main.sync_labor_feed("philjobnet", self.user, self.db)
+        self.assertEqual(counts_error.exception.status_code, 422)
+
     def test_operations_reports_demo_and_validated_data_coverage_without_secrets(self):
         with patch.dict(os.environ, {"PESO_FEED_URL": "https://feed.example.test", "PESO_FEED_API_KEY": "do-not-return-this"}):
             result = main.operations(self.user, self.db)
@@ -543,25 +596,52 @@ class WorkflowTests(unittest.TestCase):
     def test_admin_must_assign_institution_registrar_to_existing_institution(self):
         body = UserCreate(
             email="pilot.registrar@example.test",
-            password="long-test-password",
             name="Pilot Registrar",
             role="institution",
             institution_id="chmsu",
         )
-        result = main.create_user(body, self.user, self.db)
+        with patch.dict(os.environ, {"BREVO_API_KEY": "test-key", "BREVO_FROM": "noreply@example.test", "FRONTEND_ORIGINS": "https://app.example.test"}), \
+                patch("app.main.send_account_email", return_value=True) as send_email:
+            result = main.create_user(body, self.user, self.db)
+        self.assertTrue(result["invitation_sent"])
+        self.assertEqual(result["expires_in_hours"], 48)
+        self.assertIn("#setup=", send_email.call_args.args[2])
+        self.assertNotIn("temporary password", send_email.call_args.args[2].lower())
         account = self.db.query(User).filter_by(email="pilot.registrar@example.test").one()
         self.assertEqual(result["role"], "institution")
         self.assertEqual(account.institution_id, "chmsu")
 
         unassigned = UserCreate(
             email="unassigned@example.test",
-            password="long-test-password",
             name="Unassigned User",
             role="institution",
         )
         with self.assertRaises(HTTPException) as assignment_error:
             main.create_user(unassigned, self.user, self.db)
         self.assertEqual(assignment_error.exception.status_code, 422)
+
+    def test_account_invitation_failure_rolls_back_created_account(self):
+        body = UserCreate(email="failed.invite@example.test", name="Failed Invite", role="analyst")
+        with patch.dict(os.environ, {"BREVO_API_KEY": "test-key", "BREVO_FROM": "noreply@example.test", "FRONTEND_ORIGINS": "https://app.example.test"}), \
+                patch("app.main.send_account_email", return_value=False):
+            with self.assertRaises(HTTPException) as send_error:
+                main.create_user(body, self.user, self.db)
+        self.assertEqual(send_error.exception.status_code, 502)
+        self.assertIsNone(self.db.query(User).filter_by(email=body.email).first())
+
+    def test_account_invitation_link_sets_password_once(self):
+        body = UserCreate(email="invite.activate@example.test", name="Invite Activate", role="analyst")
+        with patch.dict(os.environ, {"BREVO_API_KEY": "test-key", "BREVO_FROM": "noreply@example.test", "FRONTEND_ORIGINS": "https://app.example.test"}), \
+                patch("app.main.send_account_email", return_value=True) as send_email:
+            main.create_user(body, self.user, self.db)
+            setup_link = next(line for line in send_email.call_args.args[2].splitlines() if "#setup=" in line)
+        setup_token = setup_link.rsplit("=", 1)[1]
+        response = main.confirm_password_reset(PasswordResetConfirm(token=setup_token, new_password="registrar-new-password-2026"), self.db)
+        self.assertTrue(response["success"])
+        login = main.login(LoginRequest(email=body.email, password="registrar-new-password-2026"), self.db)
+        self.assertEqual(login["user"]["role"], "analyst")
+        with self.assertRaises(HTTPException):
+            main.confirm_password_reset(PasswordResetConfirm(token=setup_token, new_password="registrar-another-password-2026"), self.db)
 
     def test_login_accepts_case_insensitive_email(self):
         response = main.login(

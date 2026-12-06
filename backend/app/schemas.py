@@ -222,7 +222,6 @@ class SkillTagsUpdate(BaseModel):
 
 class UserCreate(BaseModel):
     email: str = Field(min_length=6, max_length=254)
-    password: str = Field(min_length=12, max_length=200)
     name: str = Field(min_length=2, max_length=200)
     role: str
     institution_id: str | None = None

@@ -5,6 +5,7 @@ import io
 import logging
 import json
 import os
+import re
 from pathlib import Path
 import smtplib
 import ssl
@@ -274,11 +275,33 @@ def create_user(body: UserCreate, user: dict = Depends(current_user), db: Sessio
         raise HTTPException(status_code=422, detail="Institution users must be assigned to an existing institution")
     if body.role != "institution" and body.institution_id:
         raise HTTPException(status_code=422, detail="Only institution users may have an institution assignment")
-    row = User(id=f"user-{os.urandom(8).hex()}", username=body.email, email=body.email, password_hash=hash_password(body.password), name=body.name, role=body.role, institution_id=body.institution_id)
+    email_ready = bool((os.getenv("BREVO_API_KEY") and os.getenv("BREVO_FROM")) or all(os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "SMTP_USERNAME", "SMTP_PASSWORD")))
+    frontend_origin = next((origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGINS", "").split(",") if origin.strip()), "")
+    if not email_ready or not frontend_origin:
+        raise HTTPException(status_code=503, detail="Account setup email is not configured. Configure the email provider and FRONTEND_ORIGINS, then try again.")
+    temporary_hash = hash_password(uuid.uuid4().hex + uuid.uuid4().hex)
+    row = User(id=f"user-{os.urandom(8).hex()}", username=body.email, email=body.email, password_hash=temporary_hash, name=body.name, role=body.role, institution_id=body.institution_id)
     db.add(row)
     db.commit()
+    setup_token = jwt.encode({
+        "sub": row.id,
+        "purpose": "account-setup",
+        "password_version": hashlib.sha256(row.password_hash.encode("utf-8")).hexdigest(),
+        "exp": datetime.now(timezone.utc).timestamp() + 48 * 60 * 60,
+    }, SECRET_KEY, algorithm=ALGORITHM)
+    setup_link = f"{frontend_origin}/#setup={setup_token}"
+    email_sent = send_account_email(
+        row.email,
+        "Set up your NIR GSDS account",
+        f"Hello {row.name},\n\nAn account was created for you in the NIR Graduate Supply and Demand system as {row.role}.\n\nUse this one-time link within 48 hours to choose your password:\n{setup_link}\n\nAfter setting your password, sign in at {frontend_origin}. If you were not expecting this invitation, contact your system administrator.",
+    )
+    if not email_sent:
+        db.delete(row)
+        db.commit()
+        logger.error("Account setup email delivery failed; created account rolled back (role=%s)", body.role)
+        raise HTTPException(status_code=502, detail="Could not deliver the account setup email. No account was created; verify email provider settings and try again.")
     audit(db, user, "Created user account", f"{row.email} ({row.role})")
-    return {"id": row.id, "email": row.email, "role": row.role}
+    return {"id": row.id, "email": row.email, "role": row.role, "invitation_sent": True, "expires_in_hours": 48}
 
 
 @app.put("/api/auth/password")
@@ -437,7 +460,7 @@ def confirm_password_reset(body: PasswordResetConfirm, db: Session = Depends(get
         payload = jwt.decode(body.token, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError as exc:
         raise HTTPException(status_code=400, detail="Reset link is invalid or expired") from exc
-    if payload.get("purpose") != "password-reset" or not isinstance(payload.get("sub"), str):
+    if payload.get("purpose") not in {"password-reset", "account-setup"} or not isinstance(payload.get("sub"), str):
         raise HTTPException(status_code=400, detail="Reset link is invalid or expired")
     account = db.query(User).filter(User.id == payload["sub"]).first()
     password_version = hashlib.sha256(account.password_hash.encode("utf-8")).hexdigest() if account else None
@@ -445,7 +468,8 @@ def confirm_password_reset(body: PasswordResetConfirm, db: Session = Depends(get
         raise HTTPException(status_code=400, detail="Reset link is invalid or expired")
     account.password_hash = hash_password(body.new_password)
     db.commit()
-    audit(db, {"id": account.id, "role": account.role}, "Reset account password", "Password reset link used")
+    action = "Activate invited account" if payload.get("purpose") == "account-setup" else "Reset account password"
+    audit(db, {"id": account.id, "role": account.role}, action, "One-time password link used")
     return {"success": True}
 
 
@@ -1387,7 +1411,23 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=502, detail=f"{source_name} did not return valid JSON") from exc
 
-    records = payload.get("data", payload) if isinstance(payload, dict) else payload
+    is_philjobnet = provider.lower() == "philjobnet"
+    snapshot_period = None
+    snapshot_source = source_name
+    if is_philjobnet:
+        if not isinstance(payload, dict) or payload.get("complete_snapshot") is not True:
+            raise HTTPException(status_code=422, detail="PhilJobNet must return an explicitly complete snapshot object; partial listing feeds are not imported")
+        snapshot_period = payload.get("reporting_period")
+        if not isinstance(snapshot_period, str) or not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2]|Q[1-4])", snapshot_period.strip(), re.IGNORECASE):
+            raise HTTPException(status_code=422, detail="PhilJobNet snapshot must identify one reporting_period in YYYY-MM or YYYY-Qn format")
+        snapshot_period = re.sub(r"q", "Q", snapshot_period.strip(), flags=re.IGNORECASE)
+        snapshot_source = payload.get("source", source_name)
+        if not isinstance(snapshot_source, str) or not snapshot_source.strip():
+            raise HTTPException(status_code=422, detail="PhilJobNet snapshot source must be a non-empty string")
+        snapshot_source = snapshot_source.strip()
+        records = payload.get("data")
+    else:
+        records = payload.get("data", payload) if isinstance(payload, dict) else payload
     if not isinstance(records, list):
         raise HTTPException(status_code=422, detail="Feed response must be a JSON list or an object containing a data list")
     normalized = []
@@ -1399,16 +1439,21 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
             tags = item.get("skill_tags", item.get("skills", ""))
             if isinstance(tags, list):
                 tags = ", ".join(str(tag) for tag in tags)
-            reporting_period = item.get("reporting_period", item.get("reportingPeriod", ""))
+            reporting_period = item.get("reporting_period", item.get("reportingPeriod", snapshot_period or ""))
             if not isinstance(reporting_period, str) or reporting_period.strip().casefold() in {"", "unspecified", "demo data"}:
                 raise HTTPException(status_code=422, detail=f"Feed record {index + 1} must include a dated reporting_period")
+            if is_philjobnet and reporting_period.strip() != snapshot_period:
+                raise HTTPException(status_code=422, detail=f"PhilJobNet record {index + 1} does not match the snapshot reporting period")
+            record_source = item.get("source") or snapshot_source
+            if is_philjobnet and record_source != snapshot_source:
+                raise HTTPException(status_code=422, detail=f"PhilJobNet record {index + 1} source differs from the snapshot source")
             validated = LaborSignalCreate.model_validate({
                 "occupation": item["occupation"],
                 "category": item["category"],
                 "vacancies": item["vacancies"],
                 "monthly_growth": item.get("monthly_growth", item.get("monthlyGrowth", 0)),
                 "province": item["province"],
-                "source": item.get("source") or source_name,
+                "source": record_source if is_philjobnet else (item.get("source") or source_name),
                 "reporting_period": reporting_period,
                 "source_url": item.get("source_url", item.get("sourceUrl", "")),
                 "skill_tags": tags,
@@ -1422,6 +1467,21 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
             if isinstance(exc, HTTPException):
                 raise
             raise HTTPException(status_code=422, detail=f"Feed record {index + 1} is missing valid occupation/category/vacancies/province fields") from exc
+    removed = 0
+    if is_philjobnet:
+        incoming_keys = {
+            (item.occupation.casefold(), item.province.casefold(), item.category.casefold())
+            for item in normalized
+        }
+        prior_feed_rows = db.query(LaborSignal).filter(
+            func.lower(LaborSignal.source) == snapshot_source.casefold(),
+            LaborSignal.source_type == "feed",
+        ).all()
+        for prior in prior_feed_rows:
+            key = (prior.occupation.casefold(), prior.province.casefold(), prior.category.casefold())
+            if key not in incoming_keys:
+                db.delete(prior)
+                removed += 1
     updated = 0
     for item in normalized:
         existing = db.query(LaborSignal).filter(
@@ -1452,8 +1512,8 @@ def sync_labor_feed(provider: str, user: dict = Depends(current_user), db: Sessi
         else:
             db.add(SystemSetting(key=key, value=value))
     db.commit()
-    audit(db, user, "Synchronized labor feed", f"{source_name}: {len(normalized)} records, {updated} updated")
-    return {"provider": source_name, "imported": inserted, "updated": updated, "syncedAt": sync_at}
+    audit(db, user, "Synchronized labor feed", f"{source_name}: {len(normalized)} records, {updated} updated, {removed} stale rows removed")
+    return {"provider": source_name, "imported": inserted, "updated": updated, "removed": removed, "syncedAt": sync_at}
 
 
 def import_labor_signals_csv(content: str, user: dict, db: Session):
