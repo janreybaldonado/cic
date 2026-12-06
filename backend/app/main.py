@@ -555,7 +555,9 @@ def dashboard(user: dict = Depends(current_user), db: Session = Depends(get_db))
             "openAlerts": sum(not alert.resolved for alert in alerts),
         },
         "recommendations": recommendations,
-        "laborSignals": [{"id": item.id, "occupation": item.occupation, "category": item.category, "vacancies": item.vacancies, "monthlyGrowth": item.monthly_growth, "province": item.province, "source": item.source, "reportingPeriod": item.reporting_period, "sourceUrl": item.source_url, "sourceType": item.source_type, "skillTags": normalize_skill_tags(item.skill_tags)} for item in regional_signals],
+        # Keep seeded demonstration rows visible in the readiness counter, but
+        # out of operational labor tables and dashboard widgets.
+        "laborSignals": [{"id": item.id, "occupation": item.occupation, "category": item.category, "vacancies": item.vacancies, "monthlyGrowth": item.monthly_growth, "province": item.province, "source": item.source, "reportingPeriod": item.reporting_period, "sourceUrl": item.source_url, "sourceType": item.source_type, "skillTags": normalize_skill_tags(item.skill_tags)} for item in active_vacancy_signals],
         "alerts": [] if user["role"] == "analyst" else [{"id": item.id, "studentId": item.student_id, "severity": item.severity, "message": item.message, "resolved": item.resolved} for item in alerts],
     }
 

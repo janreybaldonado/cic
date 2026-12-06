@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from .analytics import DEFAULT_ANALYTICS_SETTINGS
 from .auth import hash_password
-from .models import Alert, Audit, Graduate, Institution, LaborSignal, Program, ProjectDeliverable, Student, SystemSetting, User
+from .models import Alert, Audit, EmploymentIndicator, Graduate, Institution, LaborSignal, Program, ProjectDeliverable, Student, SystemSetting, User
 
 PRODUCTION_DEMO_USER_EMAILS = (
     "chmsu.registrar@example.test",
@@ -80,6 +80,32 @@ def ensure_project_deliverables(db: Session):
             ))
 
 
+def ensure_public_psa_nir_indicator(db: Session):
+    # PSA RSSO-NIR reports approximately 2.07 million employed persons in 2025.
+    # Store this official aggregate separately from job-vacancy signals; it must
+    # not be interpreted as vacancies or fed into program-demand Z-scores.
+    source = "PSA RSSO-NIR, 2025 Labor Force Survey (rounded estimate)"
+    geography = "Negros Island Region"
+    occupation_group = "All employed persons (regional total)"
+    year = 2025
+    exists = db.query(EmploymentIndicator.id).filter_by(
+        source=source,
+        geography=geography,
+        occupation_group=occupation_group,
+        year=year,
+    ).first()
+    if not exists:
+        db.add(EmploymentIndicator(
+            geography=geography,
+            occupation_group=occupation_group,
+            year=year,
+            employed_persons=2_070_000,
+            source=source,
+            source_url="https://rssonir.psa.gov.ph/content/number-employed-persons-negros-island-region-posted-207-million-filipinos-aged-15-years-and",
+            unit="persons (approx.)",
+        ))
+
+
 def seed_database(db: Session):
     if os.getenv("RENDER"):
         demo_users = db.query(User).filter(User.email.in_(PRODUCTION_DEMO_USER_EMAILS)).all()
@@ -96,6 +122,7 @@ def seed_database(db: Session):
 
     if db.query(Institution).first():
         ensure_project_deliverables(db)
+        ensure_public_psa_nir_indicator(db)
         existing_settings = {setting.key for setting in db.query(SystemSetting).all()}
         for key, value in {
             "compliance.irb": "Pending",
@@ -177,4 +204,5 @@ def seed_database(db: Session):
         *[SystemSetting(key=f"analytics.{key}", value=str(value)) for key, value in DEFAULT_ANALYTICS_SETTINGS.items()],
     ])
     ensure_project_deliverables(db)
+    ensure_public_psa_nir_indicator(db)
     db.commit()

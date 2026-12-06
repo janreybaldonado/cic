@@ -451,6 +451,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(peso["credentialConfigured"])
         self.assertNotIn("do-not-return-this", str(result))
 
+    def test_public_psa_nir_annual_2025_employment_indicator_is_seeded_idempotently(self):
+        rows = self.db.query(EmploymentIndicator).filter_by(
+            source="PSA RSSO-NIR, 2025 Labor Force Survey (rounded estimate)",
+            geography="Negros Island Region",
+            year=2025,
+        ).all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].employed_persons, 2_070_000)
+        self.assertEqual(rows[0].unit, "persons (approx.)")
+        seed_database(self.db)
+        self.assertEqual(self.db.query(EmploymentIndicator).filter_by(
+            source="PSA RSSO-NIR, 2025 Labor Force Survey (rounded estimate)",
+            geography="Negros Island Region",
+            year=2025,
+        ).count(), 1)
+
+    def test_demo_labor_rows_are_excluded_from_dashboard_signals_and_analytics(self):
+        result = main.dashboard(self.user, self.db)
+        self.assertEqual(result["vacancyDataQuality"]["activeRecordCount"], 0)
+        self.assertEqual(result["laborSignals"], [])
+        self.assertGreater(self.db.query(LaborSignal).filter_by(source_type="demo").count(), 0)
+
     def test_successful_feed_sync_is_visible_in_operations(self):
         response = MagicMock()
         response.status = 200
